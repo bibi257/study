@@ -1,6 +1,6 @@
 """強いオセロ AI の手法を取り入れた版 (my_ai.py をもとにした実験版)。
 
-    python play.py --ai strong_ai.py
+    python play.py --ai strong_ai.py   (my_ai.py はこれを 1 ファイルにまとめたスロースタート AI)
 
 my_ai.py に、強豪オセロ AI (Logistello, Edax, Egaroucid) で使われている次の手法を足している。
 - Multi-ProbCut (MPC): 浅い読みの値から深い読みの値を一次式で予測し、
@@ -24,7 +24,7 @@ ENDGAME_EMPTIES = 20
 ENDGAME_TIME_LIMIT = 10.0
 # 学習した評価 (my_ai_weights.bin) を使うか。False なら手作りの評価
 # (2 万局で学習した版は、手作りの評価の版に 200 局で 43% と負け越したので、今は使わない)
-USE_LEARNED = True
+USE_LEARNED = True  # GPU で学習した点数表 (strong_ai_weights.bin) を使う。手作り版に 0.3 秒 61.5%・1 秒 55%
 
 # --- Multi-ProbCut ---
 USE_MPC = True

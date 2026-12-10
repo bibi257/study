@@ -1,0 +1,30 @@
+# 自己対戦による強化学習を 3 回続けて行う (rl ブランチに push すると動く)。
+# 1 回分の中身は rl-iter.yml。結果は rl-results ブランチに保存される:
+#   champion/strong_ai_weights.bin  今の一番強い点数表
+#   data/                            各回の自己対戦データ
+#   log.txt                          各回の学習・対戦の結果
+name: rl
+
+on:
+  push:
+    branches: [rl]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  iter1:
+    uses: ./.github/workflows/rl-iter.yml
+    with:
+      iter: 1
+  iter2:
+    needs: iter1
+    uses: ./.github/workflows/rl-iter.yml
+    with:
+      iter: 2
+  iter3:
+    needs: iter2
+    uses: ./.github/workflows/rl-iter.yml
+    with:
+      iter: 3

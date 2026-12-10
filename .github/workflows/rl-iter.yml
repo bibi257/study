@@ -1,0 +1,176 @@
+# 強化学習の 1 回分: 自己対戦 (10 台 × 40 分) → 学び直し (1 台) → 対戦 (10 台で 200 局) → 判定 (55% 以上で入れ替え)
+name: rl-iter
+
+on:
+  workflow_call:
+    inputs:
+      iter:
+        type: number
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  SELFPLAY_SECONDS: 2400
+  GATE: 55
+
+jobs:
+  selfplay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 今の一番強い点数表で打つ AI を用意
+        run: bash scripts/champion.sh gen
+      - name: 自己対戦 (約 40 分)
+        run: |
+          echo "CPU: $(nproc) コア"
+          mkdir -p out
+          python train/selfplay.py --engine gen/strong_ai.py --depth 4 --random-rate 0 --clean \
+            --games 100000 --workers "$(nproc)" --max-seconds "$SELFPLAY_SECONDS" \
+            --out "out/games_rl${{ inputs.iter }}_${{ github.run_id }}_${{ matrix.shard }}.bin"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sp-${{ inputs.iter }}-${{ matrix.shard }}
+          path: out/
+          retention-days: 7
+
+  train:
+    needs: selfplay
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: PyTorch (CPU 版) を入れる
+        run: |
+          pip install -q numpy
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sp-${{ inputs.iter }}-*
+          path: new
+          merge-multiple: true
+      - name: これまでのデータを集める
+        run: |
+          mkdir -p alldata train/data tmp
+          cp data/base/*.bin alldata/
+          git fetch -q origin selfplay-results
+          git archive origin/selfplay-results results | tar -x -C tmp
+          cp tmp/results/*.bin alldata/
+          if git fetch -q origin rl-results 2>/dev/null; then
+            git archive origin/rl-results data | tar -x -C tmp || true
+            find tmp/data -name '*.bin' -exec cp {} alldata/ \; 2>/dev/null || true
+          fi
+          cp new/*.bin alldata/
+          ls -la alldata | tail -n +2 | wc -l
+          du -sh alldata
+      - name: 学び直す (CPU)
+        run: python train/fit_gpu.py --device cpu --epochs 20 --data alldata/*.bin --out cand_weights.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cand-${{ inputs.iter }}
+          path: |
+            cand_weights.bin
+            new/*.bin
+          retention-days: 7
+
+  match:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cand-${{ inputs.iter }}
+          path: cand_art
+      - name: 新しい版と今の版を対戦させる (20 局)
+        run: |
+          bash scripts/champion.sh champ champ_ai
+          mkdir -p cand
+          cp strong_ai.py cand/cand_ai.py
+          cp cand_art/cand_weights.bin cand/strong_ai_weights.bin
+          python ais/tournament.py --players cand/cand_ai.py champ/champ_ai.py \
+            --games 20 --time 0.3 --opening 6 --workers "$(nproc)" | tee "match_${{ matrix.shard }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: match-${{ inputs.iter }}-${{ matrix.shard }}
+          path: match_${{ matrix.shard }}.txt
+          retention-days: 7
+
+  gate:
+    needs: match
+    if: always() && needs.match.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: match-${{ inputs.iter }}-*
+          path: matches
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: cand-${{ inputs.iter }}
+          path: cand_art
+      - name: 勝率を集計して、結果を rl-results ブランチに保存
+        run: |
+          read RATE GAMES < <(python3 - <<'EOF'
+          import glob, re
+          wins = games = 0.0
+          for f in glob.glob("matches/*.txt"):
+              t = open(f, encoding="utf-8").read()
+              m = re.search(r"cand_ai\s+([\d.]+)%", t)
+              n = re.search(r"1 組 (\d+) 局", t)
+              if m and n:
+                  wins += float(m.group(1)) / 100 * int(n.group(1))
+                  games += int(n.group(1))
+          print(f"{100 * wins / games:.1f}" if games else "0", int(games))
+          EOF
+          )
+          echo "新しい版の勝率: ${RATE}% (${GAMES} 局)"
+          cp -r cand_art /tmp/cand_art
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch -q origin rl-results 2>/dev/null; then
+            git checkout -q -B rl-results origin/rl-results
+          else
+            git checkout -q --orphan rl-results
+            git rm -rfq --cached . > /dev/null
+            git clean -fdq
+          fi
+          mkdir -p "data/iter${{ inputs.iter }}_${{ github.run_id }}" champion
+          cp /tmp/cand_art/new/*.bin "data/iter${{ inputs.iter }}_${{ github.run_id }}/"
+          ADOPT=$(python3 -c "print('採用' if float('${RATE}') >= ${GATE} else '不採用')")
+          if [ "$ADOPT" = "採用" ]; then
+            cp /tmp/cand_art/cand_weights.bin champion/strong_ai_weights.bin
+          fi
+          echo "$(date -u +%Y-%m-%dT%H:%MZ) run ${{ github.run_id }} 回 ${{ inputs.iter }}: 新しい版の勝率 ${RATE}% (${GAMES} 局) → ${ADOPT}" >> log.txt
+          git add -f data champion log.txt
+          git commit -qm "強化学習 回 ${{ inputs.iter }}: 勝率 ${RATE}% → ${ADOPT}"
+          for i in 1 2 3 4 5; do
+            git push -q origin rl-results && break
+            sleep $((i * 10))
+            git fetch -q origin rl-results && git rebase -q origin/rl-results
+          done
+          tail -5 log.txt
