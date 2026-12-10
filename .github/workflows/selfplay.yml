@@ -1,0 +1,70 @@
+# 学習用の自己対戦データを GitHub Actions のサーバーで手分けして作る。
+#
+# selfplay-run ブランチに push するか、Actions の画面から手動で実行すると動く。
+# 20 台がそれぞれ約 45 分ずつ train/selfplay.py を実行し、最後に結果を
+# selfplay-results ブランチの results/ にまとめて保存する。
+# 手元では: git fetch origin selfplay-results && git checkout origin/selfplay-results -- results
+name: selfplay
+
+on:
+  push:
+    branches: [selfplay-run]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 自己対戦 (約 45 分)
+        run: |
+          echo "CPU: $(nproc) コア"
+          mkdir -p out
+          python train/selfplay.py --engine train/gen_r2/strong_ai.py --depth 4 --random-rate 0 --clean \
+            --games 100000 --workers "$(nproc)" --max-seconds 2700 \
+            --out "out/games_r2_actions_${{ github.run_id }}_${{ matrix.shard }}.bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 7
+
+  collect:
+    needs: generate
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+          merge-multiple: true
+      - name: selfplay-results ブランチに保存
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p /tmp/results && cp shards/*.bin /tmp/results/
+          git fetch origin selfplay-results || true
+          if git rev-parse --verify origin/selfplay-results >/dev/null 2>&1; then
+            git checkout -B selfplay-results origin/selfplay-results
+          else
+            git checkout --orphan selfplay-results
+            git rm -rf --cached . > /dev/null
+            git clean -fdq
+          fi
+          mkdir -p results && cp /tmp/results/*.bin results/
+          git add -f results
+          git commit -m "自己対戦データ (run ${{ github.run_id }}): $(ls results | wc -l) ファイル"
+          git push origin selfplay-results
