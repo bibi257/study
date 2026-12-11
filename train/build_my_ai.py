@@ -174,6 +174,20 @@ def _report_opponent(eng, p, o, w):
         _log(f"  相手の手: {', '.join(map(str, squares))} の {len(squares)} 手 (その間こちらはパス、返されたコマ 合計 {flipped})")
 
 
+def _w(s):
+    """表示幅 (全角は 2)。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in "WFA" else 1 for ch in s)
+
+
+def _rj(s, n):
+    return " " * max(0, n - _w(s)) + s
+
+
+def _lj(s, n):
+    return s + " " * max(0, n - _w(s))
+
+
 def _print_table(rows):
     """置ける場所の一覧を表にして出力する。rows: [(手, 返すコマ, 評価値の文字, 種類, 判定), ...]"""
     _log("    手       返すコマ   評価値      種類        判定")
@@ -306,15 +320,18 @@ def _choose(board, moves):
         # 表示用の参考値: 本番の探索は最善手以外の正確な値を残さないので、全部の手を浅めに正確に読み直す
         ref_depth = max(1, min(4, depth - 2))
         ref, ref_done = _evaluate_all(eng, p, o, [bit(c) for c in moves], REFERENCE_TIME_LIMIT, ref_depth)
-        rows = []
-        for c in sorted(moves, key=lambda c: -ref.get(bit(c), -1e9)):
-            v = ref.get(bit(c))
-            rows.append((c, flips[tuple(c)], "-" if v is None else f"{v:+.1f}", kind(c),
-                         "選択 (いちばん良い手)" if c == m else "-"))
-        _print_table(rows)
         best_v = sc.get(b)
-        best_txt = f"、選んだ手の本番の値は {best_v:+.1f}" if best_v is not None else ""
-        _log(f"    (評価値は全部の手を {ref_done} 手先と 1 手浅い読みの平均で読み直した参考値。本番の探索は {depth} 手先まで読んだ{best_txt})")
+        best_txt = "-" if best_v is None else f"{best_v:+.1f}"
+        h_main, h_ref = f"本番({depth}手先)", f"浅い読み({ref_done}手先)"
+        _log("    " + _lj("手", 9) + _lj("返すコマ", 10) + _rj(h_main, 16) + _rj(h_ref, 20) + "    " + _lj("種類", 12) + "判定")
+        for c in sorted(moves, key=lambda c: (c != m, -ref.get(bit(c), -1e9))):
+            v = ref.get(bit(c))
+            main = best_txt if c == m else ("-" if best_v is None else f"{best_v:+.1f} より悪い")
+            verdict = "選択 (本番の探索でいちばん良い手)" if c == m else "-"
+            _log("    " + _lj(f"[{c[0]},{c[1]}]", 9) + _rj(str(flips[tuple(c)]), 5) + " " * 5 + _rj(main, 16)
+                 + _rj("-" if v is None else f"{v:+.1f}", 20) + "    " + _lj(kind(c), 12) + verdict)
+        _log(f"    (本番: {depth} 手先まで読んで手を決めた値。速く読むため、選んだ手より悪いとわかった手は正確な値を出さない。"
+             f"浅い読み: 全部の手を {ref_done} 手先と 1 手浅い読みの平均で読み直した参考値で、手の選び方には使わない)")
         return m, f"本気モード: strong_ai と同じ探索でいちばん良い手 ({sec:.1f} 秒、読んだ局面 {nodes})"
 
     # --- normal ---
