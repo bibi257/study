@@ -2,12 +2,13 @@
 
 [OthelloArena](https://tdu-othello.com) 用のオセロ AI です。序盤はわざと互角を保ち、自分の 4〜8 手目のどこかから本気を出す **スロースタート AI** (`my_ai.py`) と、その本気の部分に使っている **一番強い AI** (`strong_ai.py`) が入っています。
 
-- 対戦に必要なのは `my_ai.py` 1 ファイルだけです。探索エンジンと学習した点数表 (約 1.2 MB) を中に埋め込んであり、標準ライブラリだけで動きます。
+- 対戦に使うのは `my_ai.py` (約 50 KB) と、学習した点数表 `strong_ai_weights.bin` (約 1.2 MB) の 2 つです。標準ライブラリだけで動きます。
+- 点数表は `my_ai.py` と同じフォルダ (無ければ今のフォルダ) から読みます。無くても `my_ai.py` 1 つで動きますが、手作りの評価だけになるので弱くなります。
 - 対戦用クライアント (`play.py`, `arena/`) は [KousukeIshii/OthelloArenaPython](https://github.com/KousukeIshii/OthelloArenaPython) のものを使います。このリポジトリには含めていません。
 
 ## 使い方
 
-クライアントのフォルダに `my_ai.py` を置いて、いつもどおり動かします。
+クライアントのフォルダに `my_ai.py` と `strong_ai_weights.bin` を置いて、いつもどおり動かします。
 
 ```
 python play.py
@@ -50,9 +51,9 @@ python play.py
 ## ファイル
 
 ```
-my_ai.py                スロースタート AI (1 ファイル完結。train/build_my_ai.py で生成)
+my_ai.py                スロースタート AI (train/build_my_ai.py で生成。点数表は同じフォルダから読む)
 strong_ai.py            一番強い AI (strong_ai_weights.bin を読む)
-strong_ai_weights.bin   学習した点数表
+strong_ai_weights.bin   学習した点数表 (my_ai.py と strong_ai.py の両方が使う)
 ais/                    比較用の AI と総当たり戦 (tournament.py)
 train/                  自己対戦・学習・MPC の係数測定・my_ai.py の組み立て
 docs/report.html        開発レポート

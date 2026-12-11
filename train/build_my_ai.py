@@ -1,27 +1,27 @@
-"""strong_ai.py と学習した点数表から、1 ファイルで完結する my_ai.py (スロースタート AI) を作る。
+"""strong_ai.py と学習した点数表から、my_ai.py (スロースタート AI) を作る。
 
     python train/build_my_ai.py
 
 my_ai.py に入るもの:
 - strong_ai.py の探索エンジン (反復深化 αβ・Multi-ProbCut・評価・終盤の読み切り)
-- strong_ai_weights.bin の点数表 (base64 にしてファイルの末尾に埋め込む)
+- strong_ai_weights.bin の点数表は埋め込まず、my_ai.py と同じフォルダに置いて読む (無くても動く)
 - スロースタート AI の処理 (仕様書 A-7_33%メガネ)
 点数表を学習し直したら、このスクリプトを実行し直す。
 """
 
 from __future__ import annotations
 
-import base64
-import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-HEADER = '''"""スロースタート AI: 最初の方は詰めが甘いが、途中から本気を出す AI (1 ファイルで完結)。
+HEADER = '''"""スロースタート AI: 最初の方は詰めが甘いが、途中から本気を出す AI。
 
     python play.py
 
-仕様書 (A-7_33%メガネ) に基づく。ほかのファイルは読まない (探索エンジンと点数表もこのファイルに入っている)。
+仕様書 (A-7_33%メガネ) に基づく。探索エンジンはこのファイルに入っている。
+学習した点数表 strong_ai_weights.bin をこのファイルと同じフォルダ (無ければ今のフォルダ) に置くと使い、
+無ければ手作りの評価だけで打つ (このファイル 1 つでも動く。点数表があると強い)。
 このファイルは train/build_my_ai.py で strong_ai.py と strong_ai_weights.bin から作っている。
 - 普通の手 (normal) から強い手 (strong) に移行する。
   切り替えるのは、自分の手番が random[1-5] + 3 回目 (4〜8 手目のどこか) になったとき。
@@ -59,18 +59,34 @@ REFERENCE_TIME_LIMIT = 0.2  # strong のとき、表示用の参考値を読む�
 
 EMBEDDED_LOADER = '''
 
-def _load_embedded_weights():
-    """このファイルの末尾に埋め込んだ点数表を読む。"""
-    import array
-    import base64
-    import zlib
+_weights_status = ["まだ読んでいない"]
 
-    raw = zlib.decompress(base64.b64decode(_EMBEDDED_WEIGHTS))
-    arr = array.array("f")
-    arr.frombytes(raw)
-    if len(arr) != N_PHASES * N_WEIGHTS:
-        return None
-    return [arr[i * N_WEIGHTS:(i + 1) * N_WEIGHTS].tolist() for i in range(N_PHASES)]
+
+def _load_weights_near():
+    """点数表 (strong_ai_weights.bin) を、このファイルと同じフォルダ、無ければ今のフォルダから読む。
+    見つからない・壊れているときは None を返し、手作りの評価だけで打つ。"""
+    import os
+
+    dirs = []
+    try:
+        dirs.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    dirs.append(os.getcwd())
+    for d in dirs:
+        path = os.path.join(d, WEIGHTS_FILE)
+        if os.path.exists(path):
+            try:
+                w = load_learned_weights(path)
+            except Exception:
+                w = None
+            if w is not None:
+                _weights_status[0] = f"学習した点数表を使う ({path})"
+                return w
+            _weights_status[0] = f"{path} が読めないので、手作りの評価だけで打つ"
+            return None
+    _weights_status[0] = f"{WEIGHTS_FILE} が見つからないので、手作りの評価だけで打つ (置くと強くなる)"
+    return None
 '''
 
 SLOW_START = '''
@@ -288,6 +304,8 @@ def _choose(board, moves):
 
     _log("=" * 64)
     _log(f"[スロースタートAI] 自分の {_state.turn} 手目 / 本気を出すのは {_state.switch_at} 手目から → 今は {mode}")
+    if _state.turn == 1:
+        _log(f"  点数表: {_weights_status[0]}")
     _report_opponent(eng, p, o, w)
     _log(f"  空きマス {w * h - discs}、石 自分 {p.bit_count()} - 相手 {o.bit_count()}、置ける場所 {len(moves)} か所")
 
@@ -408,21 +426,15 @@ def main():
     strong_get_action = src[end:].replace("def get_action(board, moves):", "def _strong_get_action(board, moves):", 1)
     old = "_learned_cache.append(load_learned_weights())"
     assert engine.count(old) == 1
-    engine = engine.replace(old, "_learned_cache.append(_load_embedded_weights())  # 埋め込んだ点数表を使う")
-
-    weights = (ROOT / "strong_ai_weights.bin").read_bytes()
-    b64 = "\n".join(textwrap.wrap(base64.b64encode(weights).decode("ascii"), 100))
-    footer = ("\n\n# ======================================================================\n"
-              "# 学習した点数表 (strong_ai_weights.bin を zlib で圧縮し base64 にしたもの)\n"
-              "# ======================================================================\n"
-              f'_EMBEDDED_WEIGHTS = """\n{b64}\n"""\n')
+    engine = engine.replace(old, "_learned_cache.append(_load_weights_near())  # 同じフォルダの点数表を使う (無ければ手作りの評価)")
+    footer = ""
 
     override = ("\n\n# 考える時間は、ファイルの先頭の設定を使う\n"
                 "TIME_LIMIT = STRONG_TIME_LIMIT\n"
                 "ENDGAME_TIME_LIMIT = STRONG_ENDGAME_TIME_LIMIT\n")
     out = HEADER + engine.rstrip() + "\n" + override + EMBEDDED_LOADER + strong_get_action.rstrip() + "\n" + SLOW_START + footer
     (ROOT / "my_ai.py").write_text(out, encoding="utf-8")
-    print(f"my_ai.py を作りました ({len(out.encode('utf-8')) // 1024} KB、点数表 {len(weights) // 1024} KB を埋め込み)")
+    print(f"my_ai.py を作りました ({len(out.encode('utf-8')) // 1024} KB。点数表 strong_ai_weights.bin は同じフォルダに置く)")
 
 
 if __name__ == "__main__":
