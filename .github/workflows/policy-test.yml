@@ -1,0 +1,54 @@
+name: policy-test
+# 普通の手の選び方 2 種類 (plus / zero) を対戦させて比べる。1 回だけ手動で動かす。
+on:
+  workflow_dispatch:
+  push:
+    branches: [policy-test]
+    paths: [".github/workflows/policy-test.yml", "policy/**"]
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: plus と zero を 20 局対戦させる
+        run: |
+          python ais/tournament.py --players policy/plus_ai.py policy/zero_ai.py \
+            --games 20 --time 1.0 --opening 0 --workers "$(nproc)" | tee "policy_${{ matrix.shard }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: policy-${{ matrix.shard }}
+          path: policy_${{ matrix.shard }}.txt
+  summary:
+    needs: match
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: res
+      - name: 合計
+        run: |
+          cat res/*/*.txt > all.txt
+          python3 - <<'PY'
+          import re
+          s = open("all.txt", encoding="utf-8").read()
+          rates = [float(x) for x in re.findall(r"plus_ai\s+([\d.]+)%", s)]
+          diffs = [float(x) for x in re.findall(r"plus_ai\s+[\d.]+%\s+([+-][\d.]+)", s)]
+          msg = f"plus の勝率 {sum(rates)/len(rates):.1f}% ({len(rates)*20} 局)、平均石差 {sum(diffs)/len(diffs):+.1f}"
+          print(msg)
+          open("summary.txt", "w", encoding="utf-8").write(msg + "\n")
+          PY
+          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: policy-summary
+          path: |
+            summary.txt
+            all.txt
