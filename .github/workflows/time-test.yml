@@ -1,0 +1,56 @@
+name: time-test
+# 強い手の中盤の考える時間 2 秒 (t2) と 1 秒 (t1) を対戦させて比べる。
+on:
+  workflow_dispatch:
+  push:
+    branches: [policy-test]
+    paths: [".github/workflows/time-test.yml", "timetest/**"]
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 2 秒と 1 秒を 20 局対戦させる
+        run: |
+          python ais/tournament.py --players timetest/t2_ai.py timetest/t1_ai.py \
+            --games 20 --time 1.67 --opening 0 --workers "$(nproc)" | tee "time_${{ matrix.shard }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: time-${{ matrix.shard }}
+          path: time_${{ matrix.shard }}.txt
+  summary:
+    needs: match
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: res
+      - name: 合計
+        run: |
+          cat res/*/*.txt > all.txt
+          python3 - <<'PY'
+          import re
+          s = open("all.txt", encoding="utf-8").read()
+          rates = [float(x) for x in re.findall(r"t2_ai\s+([\d.]+)%", s)]
+          diffs = [float(x) for x in re.findall(r"t2_ai\s+[\d.]+%\s+([+-][\d.]+)", s)]
+          t2 = [float(x) for x in re.findall(r"t2_ai\s+[\d.]+%\s+[+-][\d.]+\s+([\d.]+)s", s)]
+          t1 = [float(x) for x in re.findall(r"t1_ai\s+[\d.]+%\s+[+-][\d.]+\s+([\d.]+)s", s)]
+          msg = f"1 手の平均時間 2 秒の版 {sum(t2)/len(t2):.2f}s / 1 秒の版 {sum(t1)/len(t1):.2f}s、2 秒の版の勝率 {sum(rates)/len(rates):.1f}% ({len(rates)*20} 局)、平均石差 {sum(diffs)/len(diffs):+.1f}"
+          print(msg)
+          open("summary.txt", "w", encoding="utf-8").write(msg + "\n")
+          PY
+          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: time-summary
+          path: |
+            summary.txt
+            all.txt
