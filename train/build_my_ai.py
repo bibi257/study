@@ -45,7 +45,7 @@ import sys
 # --- スロースタート AI の設定 ---
 NORMAL_POLICY = "zero"      # "zero": 評価値が 0 に近い手 / "plus": 0 以上で一番小さい手 / "median": 中央値の手
 NORMAL_TIME_LIMIT = 1.0     # normal のときに全部の手を評価する時間 (秒)
-STRONG_TIME_LIMIT = 1.0     # strong のとき、中盤に読む時間 (秒)
+STRONG_TIME_LIMIT = 2.0     # strong のとき、中盤に読む時間 (秒)
 STRONG_ENDGAME_TIME_LIMIT = 5.0  # strong のとき、残り 20 マス以下で読み切る時間の上限 (秒)
 SWITCH_RANDOM = (1, 5)      # 切り替える手番 = random[1-5] + SWITCH_OFFSET
 SWITCH_OFFSET = 3
