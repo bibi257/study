@@ -1,0 +1,49 @@
+name: match
+# my_ai.py (スロースタート AI) をほかの AI と 20 局ずつ対戦させる。オフライン (サーバーには繋がない)。
+on:
+  workflow_dispatch:
+  push:
+    branches: [match]
+    paths: [".github/workflows/match.yml"]
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        opp: [strong_ai, my_ai_old, my_ai_v2, my_ai_v1, trial, mcts, minimax, mobility, positional, greedy, random]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: my_ai と ${{ matrix.opp }} を 20 局対戦させる
+        run: |
+          sed -i 's/^VERBOSE = True/VERBOSE = False/' my_ai.py
+          python ais/tournament.py --players my_ai ${{ matrix.opp }} \
+            --games 20 --time 1.0 --opening 2 --workers "$(nproc)" | tee "match_${{ matrix.opp }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: match-${{ matrix.opp }}
+          path: match_${{ matrix.opp }}.txt
+  summary:
+    needs: match
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: res
+      - name: 結果の表
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import re, glob
+          print("| 相手 | my_ai の勝率 | 平均石差 | 平均思考時間 my_ai / 相手 |")
+          print("|---|---|---|---|")
+          for f in sorted(glob.glob("res/*/*.txt")):
+              s = open(f, encoding="utf-8").read()
+              opp = f.split("match_")[1][:-4]
+              me = re.search(r"\smy_ai\s+([\d.]+)%\s+([+-][\d.]+)\s+([\d.]+)s", s)
+              op = re.search(r"\s" + re.escape(opp) + r"\s+[\d.]+%\s+[+-][\d.]+\s+([\d.]+)s", s)
+              print(f"| {opp} | {me.group(1)}% | {me.group(2)} | {me.group(3)}s / {op.group(1) if op else '?'}s |")
+          PY
