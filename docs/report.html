@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>my_ai 開発レポート</title>
+<meta name="claude:search" content="オセロ AI を改良していった記録の報告書。AI の仕組み、対戦相手との対局分析、改良ごとの対戦成績の表、評価関数の学習の結果を、表と局面図で順に説明している。">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Zen+Kaku+Gothic+New:wght@700;900&family=IBM+Plex+Mono:wght@400;600&display=swap">
+<style>
+/* レイアウト: 1 段組みの報告書。本文は 40em 前後、表と局面図だけ幅を広く使う */
+:root {
+  --bg: #f5f7f3;
+  --surface: #ffffff;
+  --fg: #19221d;
+  --muted: #56645c;
+  --line: #d6ddd7;
+  --felt: #1d6a4a;
+  --felt-dark: #14523a;
+  --loss: #a94a24;
+  --win: #22744a;
+  --chip: #e7eee9;
+  --font-body: "Noto Sans JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif;
+  --font-head: "Zen Kaku Gothic New", "Noto Sans JP", "Hiragino Sans", system-ui, sans-serif;
+  --font-num: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111613; --surface: #18201b; --fg: #e3eae5; --muted: #9aa9a0; --line: #2b3530;
+    --felt: #2c8a62; --felt-dark: #1d6a4a; --loss: #e0875f; --win: #5cc28a; --chip: #223029;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111613; --surface: #18201b; --fg: #e3eae5; --muted: #9aa9a0; --line: #2b3530;
+  --felt: #2c8a62; --felt-dark: #1d6a4a; --loss: #e0875f; --win: #5cc28a; --chip: #223029;
+  color-scheme: dark;
+}
+body {
+  background: var(--bg); color: var(--fg); font-family: var(--font-body);
+  font-size: 15.5px; line-height: 1.8;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+main { max-width: 58rem; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.prose { max-width: 40em; }
+h1, h2, h3 { font-family: var(--font-head); line-height: 1.35; text-wrap: balance; margin: 0; }
+h1 { font-size: 2.1rem; font-weight: 900; letter-spacing: 0.01em; }
+h2 { font-size: 1.45rem; font-weight: 700; padding-top: 8px; border-top: 2px solid var(--fg); }
+h3 { font-size: 1.1rem; font-weight: 700; margin-top: 8px; }
+p { margin: 0; }
+ul, ol { margin: 0; padding-left: 1.3em; display: flex; flex-direction: column; gap: 6px; }
+.eyebrow { font-size: 0.8rem; letter-spacing: 0.12em; color: var(--muted); font-weight: 500; }
+.lead { font-size: 1.05rem; color: var(--muted); }
+.num, td.n, th.n { font-family: var(--font-num); font-variant-numeric: tabular-nums; }
+code { font-family: var(--font-num); font-size: 0.9em; background: var(--chip); padding: 1px 6px; border-radius: 4px; }
+pre { margin: 0; }
+pre.cmd { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; font-family: var(--font-num); font-size: 0.88rem; line-height: 1.6; }
+
+/* 要点 */
+.findings { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 12px; }
+.finding { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.finding .big { font-family: var(--font-num); font-size: 1.6rem; font-weight: 600; line-height: 1.3; }
+.finding .big.loss { color: var(--loss); }
+.finding .big.win { color: var(--win); }
+.finding p { font-size: 0.92rem; color: var(--muted); line-height: 1.6; }
+
+/* 表 */
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 700; font-size: 0.82rem; color: var(--muted); white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+td.n, th.n { text-align: right; white-space: nowrap; }
+tr.me td { background: var(--chip); font-weight: 500; }
+.tag { display: inline-block; font-size: 0.75rem; padding: 0 8px; border-radius: 999px; background: var(--chip); color: var(--fg); white-space: nowrap; }
+.tag.loss { color: var(--loss); }
+.tag.win { color: var(--win); }
+.note { font-size: 0.85rem; color: var(--muted); }
+
+/* 局面図 */
+.boards { display: flex; flex-wrap: wrap; gap: 24px; }
+.board { margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.grid { display: grid; grid-template-columns: 18px repeat(8, 30px); grid-auto-rows: 30px; gap: 0; }
+.cl { font-family: var(--font-num); font-size: 0.7rem; color: var(--muted); display: grid; place-items: center; }
+.sq { background: var(--felt); border: 1px solid var(--felt-dark); display: grid; place-items: center; }
+.sq.lg { background: color-mix(in srgb, var(--felt) 80%, #ffd75e 20%); }
+.st { width: 22px; height: 22px; border-radius: 50%; display: block; }
+.st.bk { background: #121212; box-shadow: inset 0 -2px 0 #000, 0 0 0 1px #000; }
+.st.wt { background: #f4f4f0; box-shadow: inset 0 -2px 0 #c9c9c2, 0 0 0 1px #9a9a94; }
+.mk { width: 22px; height: 22px; border-radius: 50%; display: block; border: 3px solid #ffd75e; }
+.board figcaption { font-size: 0.85rem; max-width: 17rem; line-height: 1.6; }
+.cap2 { color: var(--muted); font-family: var(--font-num); font-size: 0.8rem; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 0.82rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 14px; height: 14px; border-radius: 3px; display: inline-block; border: 1px solid var(--felt-dark); }
+
+.mermaid { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; }
+a { color: var(--felt); }
+:focus-visible { outline: 2px solid var(--felt); outline-offset: 2px; }
+@media (max-width: 480px) { h1 { font-size: 1.7rem; } body { font-size: 15px; } }
+</style>
+
+</head>
+<body>
+<main>
+
+<header style="display:flex;flex-direction:column;gap:12px">
+  <div class="eyebrow">OthelloArena 用 Python クライアント ・ 2026-12-09</div>
+  <h1>my_ai 開発レポート</h1>
+  <p class="lead prose">標準ライブラリだけで書いたオセロ AI (my_ai.py) を、比較用の AI との総当たり、OthelloArena の「お試しAI」との実戦 4 局、評価関数の学習によって改良した記録です。何をしたか、どう測ったか、何がわかったかを順にまとめます。</p>
+</header>
+
+<section>
+  <h2>要点</h2>
+  <div class="findings">
+    <div class="finding"><div class="big win">91〜100%</div><p>自作の比較用 AI (7 種類) に対する my_ai の総合勝率。単純なルールの AI や浅い先読みの AI には、ほぼ負けない。</p></div>
+    <div class="finding"><div class="big loss">0 勝 4 敗</div><p>お試しAI との実戦。17−47、6−58、10−54、13−51。どの局も「打てる場所」で押され、隅を取られて負けた。</p></div>
+    <div class="finding"><div class="big">10 / 10</div><p>4 局のうち 2 局以上で現れた白番の局面 10 種類すべてで、お試しAI は同じ手を打った。乱数を使わない AI と考えられる。</p></div>
+    <div class="finding"><div class="big win">61.5% → 60.2%</div><p>GPU で学習した評価の版が手作りの評価の版に勝った率と、対局データを作り直して学び直した版が、さらにその版に勝った率 (どちらも 200 局)。最初の学習 (43% で負け越し) から方法を変えて、今の my_ai に採用した。</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>my_ai の仕組み</h2>
+  <p class="prose">1 手ごとに、打てる手を全部先読みして、いちばん良い局面に進む手を選びます。先読みは「自分は最善、相手も最善」を仮定するミニマックス法を、無駄な枝を切る αβ 法で速くしたものです。時間いっぱい、1 手先、2 手先…と深さを増やしながら読み直します (反復深化)。</p>
+  <pre class="mermaid">
+flowchart TD
+  A[局面と打てる手を受け取る] --> B{残りの空きマスは<br>20 以下?}
+  B -- いいえ --> C[反復深化 + αβ 法で<br>最大 3 秒読む]
+  C --> D[読みの先端の局面を<br>評価関数で点数化]
+  D --> F[いちばん点数の高い手を返す]
+  B -- はい --> G[1.5 秒だけ普通に読んで<br>手の順番を決める]
+  G --> E[勝ち・負け・引き分けを<br>最後まで読み切る]
+  E -- 勝ちか引き分けの手がある --> F
+  E -- 負けしかない / 10 秒で終わらない --> H[普通に読んだ最善手]
+  H --> F
+  </pre>
+  <h3>主な工夫</h3>
+  <ul class="prose">
+    <li><b>ビットボード</b>: 盤面を 64 ビットの整数 2 つ (自分・相手) で表し、合法手と裏返る石をビット演算でまとめて計算する。Python でも 1 秒に約 4〜5 万局面を読める。</li>
+    <li><b>手の並べ替え</b>: 「相手の打てる場所が少なくなる手」から先に読むと、αβ 法で切れる枝が増えて深く読める。</li>
+    <li><b>置換表</b>: 一度読んだ局面の結果を覚えておき、手順違いで同じ局面に来たときに使い回す。</li>
+    <li><b>評価関数</b>: 打てる場所の数、相手の石に接する空きマスの数、空きマスに接する自分の石の少なさ、隅、隅の隣 (X 打ち・C 打ち) の危険度、辺の確定石を点数にする。石数そのものは数えない (理由は次の章)。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>比較用の AI と総当たり</h2>
+  <p class="prose">強さを測る相手として、考え方の違う AI を 7 種類作り、総当たりで対戦させました。同じ組み合わせでは、最初の 4 手をランダムに決めた開局を先手・後手入れ替えて打っています。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>AI</th><th>考え方</th><th class="n">総合勝率</th></tr></thead>
+      <tbody>
+        <tr class="me"><td>my_ai (v1)</td><td>反復深化 αβ 法 + 手作りの評価 + 終盤の読み切り</td><td class="n">100.0%</td></tr>
+        <tr><td>minimax</td><td>点数表だけを評価にして 4 手先まで読む</td><td class="n">75.7%</td></tr>
+        <tr><td>mcts</td><td>モンテカルロ木探索。ランダムに最後まで打つ試行の勝率で選ぶ</td><td class="n">71.4%</td></tr>
+        <tr><td>positional</td><td>マスごとの点数表で 1 手先だけ見る</td><td class="n">50.0%</td></tr>
+        <tr><td>trial</td><td>お試しAI のまね (X・C 打ちを避け、少なく返す手)</td><td class="n">40.0%</td></tr>
+        <tr><td>mobility</td><td>隅は取り、相手の打てる場所が最少になる手</td><td class="n">36.1%</td></tr>
+        <tr><td>greedy</td><td>いちばん多く返せる手</td><td class="n">14.6%</td></tr>
+        <tr><td>random</td><td>ランダム</td><td class="n">12.1%</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">8 種類 × 各組み合わせ 20 局、時間で考える AI は 1 手 0.3 秒。1 組 20 局なので、組ごとの勝率は ±10% ほどぶれる。greedy (多く返す) がランダムにも負けるのは、序盤に石を増やすと相手の打てる場所が増えるため。</p>
+</section>
+
+<section>
+  <h2>お試しAI との実戦</h2>
+  <p class="prose">OthelloArena のサーバー側にいる「お試しAI」と 4 局打ち、4 局とも負けました。play.py の出力から棋譜を再現し、各局面で打てる場所の数を数え、残り 16 マス以下は最後まで読み切って形勢を調べました。</p>
+
+  <h3>1 局目 (17−47): 石を取りすぎて打つ場所がなくなった</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th class="n">手</th><th>黒の手</th><th class="n">石数 黒−白</th><th class="n">打てる場所 黒 / 白</th><th>読み切りの結果</th></tr></thead>
+      <tbody>
+        <tr><td class="n">31</td><td>[7,3] 辺</td><td class="n">17−17</td><td class="n">11 / 10</td><td></td></tr>
+        <tr><td class="n">35</td><td>[7,2] 辺</td><td class="n">24−14</td><td class="n">12 / 11</td><td></td></tr>
+        <tr><td class="n">39</td><td>[7,7] 隅</td><td class="n">30−12</td><td class="n">8 / 12</td><td></td></tr>
+        <tr><td class="n">41</td><td>[4,6]</td><td class="n">33−11</td><td class="n">5 / 12</td><td></td></tr>
+        <tr><td class="n">45</td><td>[6,4]</td><td class="n">35−13</td><td class="n">7 / 9</td><td><span class="tag loss">最善でも 20 石負け</span></td></tr>
+        <tr><td class="n">49</td><td>[7,0] 隅</td><td class="n">34−18</td><td class="n">4 / 7</td><td><span class="tag loss">最善でも 30 石負け</span></td></tr>
+        <tr><td class="n">60</td><td colspan="2">終局 (黒は 2 回パス)</td><td class="n">17−47</td><td></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="prose">石数では 33−11 と大きくリードしていたのに、打てる場所は 5 対 12 でした。当時の評価関数は「盤上の石が 39 個以上になったら、石が多いほど良い」「辺の石は良い」と点を付けていたため、終盤の前から石と辺を取りに行き、自分の打つ場所を消していました。お試しAI は 38 手目と 42 手目に、わざと隅を渡す手まで使って黒の手を詰めています。</p>
+
+  <h3>2 局目 (6−58): 読みの深さで負けた</h3>
+  <p class="prose">1 局目を受けて評価関数を直してから (次の章) 打った 2 局目です。今度は石を取りすぎてはいませんが、33〜39 手目に打てる場所が急に減り、X 打ちや C 打ちに追い込まれました。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th class="n">手</th><th>黒の手</th><th class="n">石数 黒−白</th><th class="n">打てる場所 黒 / 白</th><th class="n">my_ai の形勢判断</th></tr></thead>
+      <tbody>
+        <tr><td class="n">31</td><td>[6,4]</td><td class="n">16−18</td><td class="n">11 / 10</td><td class="n">+3.1 石</td></tr>
+        <tr><td class="n">33</td><td>[6,3]</td><td class="n">17−19</td><td class="n">10 / 11</td><td class="n">+1.1 石</td></tr>
+        <tr><td class="n">35</td><td>[1,1] X 打ち</td><td class="n">16−22</td><td class="n">8 / 12</td><td class="n">−1.9 石</td></tr>
+        <tr><td class="n">37</td><td>[7,1] C 打ち</td><td class="n">19−21</td><td class="n">7 / 12</td><td class="n">−8.9 石</td></tr>
+        <tr><td class="n">39</td><td>[6,1] X 打ち</td><td class="n">21−21</td><td class="n">5 / 11</td><td class="n">−13.1 石</td></tr>
+        <tr><td class="n">45</td><td>[6,0]</td><td class="n">17−31</td><td class="n">5 / 10</td><td><span class="tag loss">読み切り: 最善でも 36 石負け</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="prose">31 手目に my_ai が「やや有利」と判断していた局面は、お試しAI の読みでは数手後に崩れる形でした。my_ai が中盤に 3 秒で読めるのは 7 手先前後までで、その先の崩れを見落としています。</p>
+
+  <div class="boards">
+    <figure class="board"><div class="grid" role="img" aria-label="1局目 41手目の直前 (黒番)。印は実際に打った [4,6]"><div class="cl"></div><div class="cl">0</div><div class="cl">1</div><div class="cl">2</div><div class="cl">3</div><div class="cl">4</div><div class="cl">5</div><div class="cl">6</div><div class="cl">7</div><div class="cl">0</div><div class="sq"></div><div class="sq"></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="sq"></div><div class="sq"></div><div class="cl">1</div><div class="sq"></div><div class="sq"></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="sq"></div><div class="sq"></div><div class="cl">2</div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="cl">3</div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="cl">4</div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="sq"></div><div class="cl">5</div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="cl">6</div><div class="sq"></div><div class="sq lg"></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq nx"><span class="mk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="cl">7</div><div class="sq"></div><div class="sq lg"></div><div class="sq"><span class="st wt"></span></div><div class="sq lg"></div><div class="sq lg"></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div></div><figcaption>1局目 41手目の直前 (黒番)。印は実際に打った [4,6]<br><span class="cap2">黒 33 − 白 11・黒の打てる場所 5</span></figcaption></figure>
+    <figure class="board"><div class="grid" role="img" aria-label="2局目 35手目の直前 (黒番)。印は実際に打った X 打ち [1,1]"><div class="cl"></div><div class="cl">0</div><div class="cl">1</div><div class="cl">2</div><div class="cl">3</div><div class="cl">4</div><div class="cl">5</div><div class="cl">6</div><div class="cl">7</div><div class="cl">0</div><div class="sq"></div><div class="sq lg"></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"></div><div class="sq"></div><div class="sq"></div><div class="cl">1</div><div class="sq lg"></div><div class="sq nx"><span class="mk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq lg"></div><div class="sq lg"></div><div class="sq"></div><div class="cl">2</div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq lg"></div><div class="cl">3</div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="cl">4</div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="cl">5</div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="sq"></div><div class="cl">6</div><div class="sq lg"></div><div class="sq lg"></div><div class="sq"><span class="st wt"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"><span class="st bk"></span></div><div class="sq"></div><div class="sq"></div><div class="cl">7</div><div class="sq"></div><div class="sq"></div><div class="sq"><span class="st wt"></span></div><div class="sq"></div><div class="sq"></div><div class="sq"></div><div class="sq"></div><div class="sq"></div></div><figcaption>2局目 35手目の直前 (黒番)。印は実際に打った X 打ち [1,1]<br><span class="cap2">黒 16 − 白 22・黒の打てる場所 8</span></figcaption></figure>
+  </div>
+  <div class="legend">
+    <span><span class="sw" style="background:color-mix(in srgb, var(--felt) 80%, #ffd75e 20%)"></span>黒が打てる場所</span>
+    <span><span class="mk" style="width:14px;height:14px;border-width:2px"></span>実際に打った手</span>
+    <span>座標は [列, 行]、左上が [0,0]</span>
+  </div>
+
+
+  <h3>3・4 局目 (10−54、13−51): 序盤から押された</h3>
+  <p class="prose">評価の学習を試していた途中の版 (学習した評価を使う設定) で打った 2 局です。裏で学習用のデータを作っていて CPU をほぼ使い切っていたため、普段より浅くしか読めていない条件でした。2 局は 14 手目まで同じ手順で、表は 4 局目です。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th class="n">手</th><th>黒の手</th><th class="n">石数 黒−白</th><th class="n">打てる場所 黒 / 白</th><th class="n">形勢 (手作りの評価で 5 秒読み)</th></tr></thead>
+      <tbody>
+        <tr><td class="n">13</td><td>[3,1]</td><td class="n">7−9</td><td class="n">8 / 14</td><td class="n">−1.4 石</td></tr>
+        <tr><td class="n">17</td><td>[1,2]</td><td class="n">8−12</td><td class="n">10 / 12</td><td class="n">−5.1 石</td></tr>
+        <tr><td class="n">21</td><td>[3,5]</td><td class="n">10−14</td><td class="n">10 / 17</td><td class="n">−8.2 石</td></tr>
+        <tr><td class="n">25</td><td>[4,0]</td><td class="n">13−15</td><td class="n">7 / 14</td><td class="n">−11.9 石</td></tr>
+        <tr><td class="n">29</td><td>[1,1] X 打ち</td><td class="n">16−16</td><td class="n">6 / 14</td><td class="n">−19.8 石</td></tr>
+        <tr><td class="n">37</td><td>[0,1] C 打ち</td><td class="n">24−16</td><td class="n">7 / 14</td><td class="n">−28.1 石</td></tr>
+        <tr><td class="n">45</td><td>[7,4]</td><td class="n">22−26</td><td class="n">6 / 7</td><td><span class="tag loss">読み切り: 最善でも 34 石負け</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="prose">13 手目の時点で、打てる場所はすでに 8 対 14 でした。1・2 局目のように中盤の一手で崩れたのではなく、序盤から少しずつ押されています。3 局目も同じ流れで、43 手目には最善でも 42 石負けの局面でした。</p>
+
+  <h3>お試しAI について分かったこと</h3>
+  <ul class="prose">
+    <li>4 局のうち 2 局以上で同じ局面になった白番は 10 種類あり、白の手はすべて同じだった (1・2 局目は手順違いで同じ局面に合流した場合も含む)。同じ局面では同じ手を打つと考えられる (4 局分の観察で、確定ではない)。</li>
+    <li>序盤は返す枚数の少ない手、X 打ち・C 打ちを避ける手が多いが、中盤以降はわざと隅を渡す手も打つ。単純なルールではなく、深く読む AI と考えられる。</li>
+    <li>この観察をもとに作った「まね」の AI (trial) は、比較用の AI の中で中くらいの強さだった。本物はそれよりずっと強い。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>改良と効果</h2>
+  <p class="prose">改良のたびに、改良前の版と対戦させて勝ち越すかで効果を確かめました。改良前の版は ais/ に残しています (my_ai_v1: 最初の版、my_ai_v2: 評価の修正と終盤の読み切りを入れた版)。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>変更</th><th>比較相手</th><th class="n">局数</th><th class="n">1 手の時間</th><th class="n">新しい版の勝率</th></tr></thead>
+      <tbody>
+        <tr><td>評価関数の修正 (石数と辺の加点をやめ、打てる場所・潜在的に打てる場所を重視)</td><td>v1</td><td class="n">100</td><td class="n">0.3 秒</td><td class="n">62%</td></tr>
+        <tr><td>上に加えて、残り 20 マスからの勝ち負け読み切り</td><td>v1</td><td class="n">40</td><td class="n">0.3 秒</td><td class="n">65%</td></tr>
+        <tr><td>評価の重み 11 種類を自動で上げ下げ (1 回 160 局)</td><td>調整前</td><td class="n">160 × 22</td><td class="n">0.1 秒</td><td class="n">41.6〜54.1%<br><span class="note">基準 57% に届かず、変更なし</span></td></tr>
+        <tr><td>評価の学習 (形の点数だけ、1 万局)</td><td>v2</td><td class="n">100</td><td class="n">0.3 秒</td><td class="n">43%</td></tr>
+        <tr><td>評価の学習 (手作りの評価を土台にし、珍しい形の点数を抑える、1 万局)</td><td>v2</td><td class="n">100</td><td class="n">0.3 秒</td><td class="n">51.5%</td></tr>
+        <tr><td>同じ方法で 2 万局 (約 120 万局面) から学習</td><td>v2</td><td class="n">200</td><td class="n">0.3 秒</td><td class="n">43.2%<br><span class="note">採用せず</span></td></tr>
+        <tr><td>強豪 AI の手法 (Multi-ProbCut・並べ替え・終盤の工夫) を入れた strong_ai.py</td><td>my_ai</td><td class="n">200</td><td class="n">0.3 秒</td><td class="n">51.7%</td></tr>
+        <tr><td>同上</td><td>my_ai</td><td class="n">100</td><td class="n">1.0 秒</td><td class="n">54.5%</td></tr>
+        <tr><td>同上で、枝を切る基準をゆるめた版 (MPC_T 1.5 → 1.0)</td><td>my_ai</td><td class="n">200</td><td class="n">0.3 秒</td><td class="n">46.8%<br><span class="note">採用せず</span></td></tr>
+        <tr><td>GPU (Adam) で学習した評価を strong_ai に入れる (1 回目のデータ)</td><td>手作り評価の strong_ai</td><td class="n">200</td><td class="n">0.3 秒</td><td class="n">61.5%</td></tr>
+        <tr><td>同上</td><td>手作り評価の strong_ai</td><td class="n">60</td><td class="n">1.0 秒</td><td class="n">55%<br><span class="note">my_ai には 63%</span></td></tr>
+        <tr><td>学習版同士で作り直したデータ (約 207 万局面) を加えて学び直す</td><td>1 つ前の版</td><td class="n">200</td><td class="n">0.3 秒</td><td class="n">60.2%</td></tr>
+        <tr><td>MPC の係数を学習した評価で測り直す</td><td>1 つ前の版</td><td class="n">200</td><td class="n">0.3 秒</td><td class="n">51.7%<br><span class="note">採用せず</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">1 回目の評価修正では、新しい版の方が 1 手あたり少し長く考えていた (0.29 秒 対 0.20 秒) ので、62% の一部は時間差による可能性がある。2 回目以降は考える時間がほぼ同じ。</p>
+</section>
+
+<section>
+  <h2>評価関数の学習</h2>
+  <p class="prose">強いオセロ AI (Logistello など) と同じ方式で、局面の形ごとの点数を対局データから学習しました。</p>
+  <ol class="prose">
+    <li><b>データ作り</b>: my_ai 同士で 20,000 局打たせた。最初の 4〜12 手はランダム、中盤は 3 手先まで読み、残り 14 マスからは完全に読み切って打つ。各局面に「最終的な石差」を正解として付けた (約 120 万 局面)。</li>
+    <li><b>形の取り出し</b>: 盤面を 8 通りに回転・反転し、それぞれから辺 (+X 2 マス)、隅の 2×5 と 3×3、2〜4 行目、対角線の 7 種類の形を取り出す。各マスは空き・自分・相手の 3 通りなので、形は 3 進数で番号を付けられる。</li>
+    <li><b>学習</b>: 「手作りの評価 × 倍率 + 形ごとの点数の合計 + 打てる場所の差 × 係数」が最終石差に近づくように、点数を少しずつ直す (正規化 LMS)。序盤〜終盤を空きマス 10 ずつ 6 段階に分け、別々に学習する。出現回数の少ない形は点数を 0 に近づける。</li>
+  </ol>
+  <h3>予想の正確さ (検証用データでの誤差)</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>段階</th><th class="n">空きマス</th><th class="n">常に 0 と予想</th><th class="n">手作りの評価</th><th class="n">学習した評価</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td class="n">1〜10</td><td class="n">28.7 石</td><td class="n">13.8 石</td><td class="n"><b>6.7 石</b></td></tr>
+        <tr><td>1</td><td class="n">11〜20</td><td class="n">29.4 石</td><td class="n">16.4 石</td><td class="n"><b>12.2 石</b></td></tr>
+        <tr><td>2</td><td class="n">21〜30</td><td class="n">29.5 石</td><td class="n">21.9 石</td><td class="n"><b>20.0 石</b></td></tr>
+        <tr><td>3</td><td class="n">31〜40</td><td class="n">29.5 石</td><td class="n">24.8 石</td><td class="n"><b>24.2 石</b></td></tr>
+        <tr><td>4</td><td class="n">41〜50</td><td class="n">29.5 石</td><td class="n">26.6 石</td><td class="n"><b>26.2 石</b></td></tr>
+        <tr><td>5</td><td class="n">51〜60</td><td class="n">29.5 石</td><td class="n">29.1 石</td><td class="n"><b>29.1 石</b></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">誤差は「予想した石差と実際の最終石差のずれ」の 2 乗平均の平方根 (石数)。手作りの評価は、石差に合うよう倍率だけ調整した場合の値。</p>
+  <p class="prose">学習した評価は、残り 30 マス以下では手作りの評価より明らかに正確に最終石差を予想できました。しかし改善は空き 21〜30 で 1.8 石、空き 31〜50 で 0.4〜0.6 石にとどまり、序盤 (空き 51〜60) では改善がありません。実戦では残り 20 マス以下を読み切りで打つので、評価が効く範囲では手作りの評価とほとんど差がありません。そのうえ形を取り出す計算の分だけ評価 1 回が 2〜3 倍遅くなり、同じ時間で読める深さが浅くなります。全データで学習した版は学習前の版に 200 局で 43.2% と負け越したため、my_ai.py では学習した評価を使わない設定 (USE_LEARNED = False) にしました。点数表と学習の仕組みは残してあります。最初に試した形の点数だけの版が負け越したのは、データにほとんど出てこない形の点数が当てにならず、先読みがその「評価の穴」を選んでしまうためと考えられます。</p>
+  <h3>GPU で学び直した結果 (採用)</h3>
+  <p class="prose">上の結論のあと、学習のやり方を 2 つ変えてやり直しました。結果、学習した評価は対戦でもはっきり強くなり、今の my_ai.py に入っています。</p>
+  <ol class="prose">
+    <li><b>学習方法</b>: 1 局面ずつ点数を直す方法から、PyTorch で全データをまとめて何十周も学習する方法 (Adam、L2 正則化) に変えた。土台は同じく手作りの評価。学習は AMD の内蔵 GPU で行い、1 周約 2〜6 秒で終わる。</li>
+    <li><b>対局データの作り直し</b>: 学習した評価で打つ strong_ai 同士で、4 手先まで読む対局を作り直した。Egaroucid にならって途中のランダムな手をなくし、序盤のランダムな部分は学習に使わない。この PC で約 16 万局面、GitHub Actions のサーバー 20 台 (各 45 分、1 回だけ) で約 191 万局面を作った。</li>
+  </ol>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>版</th><th>学習データ</th><th>比較相手</th><th class="n">勝率 (200 局, 0.3 秒)</th></tr></thead>
+      <tbody>
+        <tr><td>学習版 1</td><td>1 回目 (約 120 万局面)</td><td>手作り評価の strong_ai</td><td class="n">61.5%</td></tr>
+        <tr class="me"><td>学習版 2 (今の my_ai)</td><td>1 回目 + 2 回目 (約 327 万局面)</td><td>学習版 1</td><td class="n">60.2%</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">2 回目のデータは打ち手が強くランダムな手もないため、検証用データでの予想の誤差は空き 31〜40 マスで 16.1 石と、1 回目のデータ (23.6 石) より小さかった。ただし検証に使った局面が違うので、数字を直接は比べられない。</p>
+  <h3>参考: 公開されている AlphaZero 方式のモデル</h3>
+  <p class="prose">ZIP で入手した、AlphaZero 方式で 220 世代学習したネットワーク (約 1600 万パラメータ) も比べました。数値だけを読む安全な方法で読み込み、1 手 100 回の探索で打たせたところ、各組 10 局の総当たりで総合勝率 12.5% (strong_ai に 1 勝 9 敗) でした。1 手に 5 秒かけても 1 秒の strong_ai に及ばないので、手の並べ替えなどにも使っていません。</p>
+</section>
+
+<section>
+  <h2>強豪 AI の手法を取り入れた版 (strong_ai.py → 今の my_ai.py)</h2>
+  <p class="prose">強豪オセロ AI の公開情報を調べ、Python の αβ 探索に組み込める手法を my_ai に足した実験版を作りました。主な情報源は、Egaroucid の開発者による技術解説と、Logistello の作者 Buro の論文です。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>手法</th><th>中身</th><th>出どころ</th></tr></thead>
+      <tbody>
+        <tr><td>Multi-ProbCut (MPC)</td><td>浅い読みの値から深い読みの値を一次式 (深い値 ≈ a × 浅い値 + b、外れ具合 σ) で予測し、深く読んでも窓の外になる見込みが 1.5σ 以上ある枝は読まずに切る。係数は自己対戦の 600 局面で、深さ 3〜8 と序盤・中盤・終盤ごとに測った。</td><td>Logistello (Buro)。1997 年に世界チャンピオンに 6−0 で勝ったときの中核技術</td></tr>
+        <tr><td>手の並べ替え</td><td>相手の打てる場所に加え、打った後に自分の石に接する空きマスの数 (潜在的な着手可能数) が少ない手を先に読む。</td><td>Egaroucid の解説</td></tr>
+        <tr><td>準偶数理論</td><td>残りが少ないとき、盤を 4 区画に分けて空きマスが奇数の区画の手を先に読む。</td><td>Egaroucid の解説</td></tr>
+        <tr><td>確定石による枝刈り</td><td>確定石が自分 B 個・相手 W 個なら、最終石差は 2B−64 から 64−2W の間に収まる。この範囲が窓の外なら読まずに返す。</td><td>Egaroucid の解説</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>効果</h3>
+  <ul class="prose">
+    <li><b>読める深さ</b>: 中盤の 12 局面で、1 秒で読み終えた深さの平均が 5.3 手から 6.1 手に伸びた (MPC の効果)。</li>
+    <li><b>終盤の読み切り</b>: 残り 10〜14 マスの 40 局面で、答えは my_ai と全部一致し、読んだ局面の数は 15% 減った (時間は 8% 短縮)。</li>
+    <li><b>対戦</b>: my_ai に対して 1 手 0.3 秒で 51.7% (200 局)、1 手 1 秒で 54.5% (100 局)。考える時間が長いほど差が開く傾向はあるが、どちらも誤差 (±3.5〜5%) の範囲で、はっきり強くなったとは言えない。</li>
+  </ul>
+  <h3>GPU について</h3>
+  <p class="prose">このパソコンの GPU は AMD の内蔵 GPU で、NVIDIA の CUDA は使えません。そこで、AMD の GPU でも PyTorch を動かせる torch-directml を専用の仮想環境 (.venv-gpu) に入れ、評価関数の学習に使いました。測ってみると、この内蔵 GPU は 16 コアの CPU より 1.6〜1.9 倍遅い (6.5 万局面の学習 1 回で CPU 27 ミリ秒、GPU 51 ミリ秒) ものの、全データ 1 周でも数秒なので実用上の差はありません。対局中の探索には GPU を使っていません。αβ 探索は 1 局面ずつ評価して枝を切る方式で、1 回の計算を GPU に送る手間の方が評価そのものより重いためです。強豪 AI も探索は CPU で行っています。</p>
+</section>
+
+<section>
+  <h2>強化学習 (GitHub Actions で 3 回)</h2>
+  <p class="prose">このパソコンを使わずに、GitHub Actions (bibi257/study の rl ブランチ) で「自己対戦 → 評価関数の学習 → 今の版と対戦 → 勝てば交代」を 3 回続けて回しました。1 回あたり、10 台で 40 分の自己対戦 (読みの深さ 4) を行い、それまでのデータ全部で学習し、今の版と 1 手 0.3 秒で 200 局対戦します。勝率 55% 以上なら新しい版を採用します (AlphaZero と同じ決め方)。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>回</th><th>新しい版の勝率 (200 局)</th><th>結果</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>55.0%</td><td>採用</td></tr>
+        <tr><td>2</td><td>50.8%</td><td>不採用</td></tr>
+        <tr><td>3</td><td>52.8%</td><td>不採用</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <ul class="prose">
+    <li><b>採用した版</b>: 1 回目の版を strong_ai_weights.bin に入れ、my_ai.py を作り直した (前の版は train/data/w_all_backup.bin に保存)。</li>
+    <li><b>注意</b>: 1 回目の 55.0% はちょうど基準の線上で、200 局の誤差 (±3.5%) を考えると、はっきり強くなったとまでは言えない。2・3 回目は差がつかず、今のデータ量と探索の深さでは伸びが頭打ちになりつつある。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>わかったことと限界</h2>
+  <ul class="prose">
+    <li><b>中盤は石数より打てる場所</b>: 1 局目の負けは、評価関数が石数と辺に点を付けていたのが原因だった。直した版は直す前の版に 62〜65% 勝つ。</li>
+    <li><b>お試しAI との差は読みの深さと局面の判断</b>: 4 局とも負けた。1 局目は石の取りすぎ、2 局目は中盤の崩れ、3・4 局目は序盤から打てる場所で押された。Python で 3 秒に読めるのは 7 手先前後までで、これより深く読む相手には押し切られる。</li>
+    <li><b>評価の学習は、やり方しだいで効く</b>: 1 局面ずつ直す単純な方法では負け越した (43%) が、全データを何十周も学習する方法 (Adam) に変えると 61.5% で勝ち越した。さらに強い打ち手でランダムな手を除いたデータを加えると、もう一段 (60.2%) 強くなった。</li>
+    <li><b>測定の幅</b>: お試しAI との対戦は 4 局だけで、うち 2 局は CPU をほぼ使い切った状態で打った。自作 AI 同士の勝率は 1 組 20〜100 局で、±5〜10% は誤差の範囲。</li>
+  </ul>
+  <h3>次に試せること</h3>
+  <ul class="prose">
+    <li><b>対お試しAI 用の定石帳 (いちばん有望)</b>: お試しAI は 4 局を通して同じ局面で同じ手を返したので、対局のたびに相手の応手を記録し、負けた分かれ道で別の手を試せる。1 度勝てば、その手順をなぞって毎回勝てる。</li>
+    <li><b>学習の繰り返し</b>: 今の my_ai 同士の対局で 3 回目のデータを作り、もう一度学び直す。2 回目と同じ伸びが続くかを確かめる。</li>
+    <li><b>考える時間を延ばす</b>: サーバー側に時間制限は見当たらないので、TIME_LIMIT を 10 秒程度にすれば 1〜2 手深く読める。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>再現方法</h2>
+  <p class="prose">すべてローカルで動き、サーバーには接続しません。</p>
+  <pre class="cmd">python ais/tournament.py --games 20 --time 0.3          # 総当たり
+python ais/tournament.py --players my_ai my_ai_v2 --games 100
+python train/selfplay.py --games 20000                    # 学習用の対局データ
+python train/selfplay.py --engine train/gen_r2/strong_ai.py --depth 4 --random-rate 0 --clean
+.venv-gpu/Scripts/python train/fit_gpu.py                 # GPU で学習 → strong_ai_weights.bin
+python train/mpc_calibrate.py                             # MPC の係数を測る
+python ais/tournament.py --players my_ai my_ai_old --games 200</pre>
+  <p class="note">現在の my_ai.py は strong_ai に学習版 2 の評価を入れたもの (strong_ai_weights.bin を読む)。前の my_ai は ais/my_ai.py に残してある。ファイル: my_ai.py (本体)、strong_ai_weights.bin (GPU で学習した点数表)、my_ai_weights.bin (最初の学習の点数表、今は使っていない)、ais/ (比較用 AI と総当たり)、train/ (データ作りと学習)。</p>
+</section>
+
+</main>
+
+</body>
+</html>

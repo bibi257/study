@@ -1,0 +1,3 @@
+# 対戦には不要 (my_ai.py は標準ライブラリだけで動く)。評価関数の学習 (train/fit_gpu.py) にだけ使う。
+numpy
+torch
