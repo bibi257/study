@@ -1,5 +1,5 @@
 name: match
-# my_ai.py (スロースタート AI) をほかの AI と 20 局ずつ対戦させる。オフライン (サーバーには繋がない)。
+# my_ai.py (スロースタート AI) を strong_ai・my_ai_v2 と 100 局ずつ (20 局 x 5 台) 対戦させる。オフライン (サーバーには繋がない)。
 on:
   workflow_dispatch:
   push:
@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        opp: [strong_ai, my_ai_old, my_ai_v2, my_ai_v1, trial, mcts, minimax, mobility, positional, greedy, random]
+        opp: [strong_ai, my_ai_v2]
+        shard: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,11 +23,11 @@ jobs:
         run: |
           sed -i 's/^VERBOSE = True/VERBOSE = False/' my_ai.py
           python ais/tournament.py --players my_ai ${{ matrix.opp }} \
-            --games 20 --time 1.0 --opening 2 --workers "$(nproc)" | tee "match_${{ matrix.opp }}.txt"
+            --games 20 --time 1.0 --opening 2 --workers "$(nproc)" | tee "match_${{ matrix.opp }}_${{ matrix.shard }}.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: match-${{ matrix.opp }}
-          path: match_${{ matrix.opp }}.txt
+          name: match-${{ matrix.opp }}-${{ matrix.shard }}
+          path: match_${{ matrix.opp }}_${{ matrix.shard }}.txt
   summary:
     needs: match
     runs-on: ubuntu-latest
@@ -37,13 +38,17 @@ jobs:
       - name: 結果の表
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import re, glob
-          print("| 相手 | my_ai の勝率 | 平均石差 | 平均思考時間 my_ai / 相手 |")
-          print("|---|---|---|---|")
+          import re, glob, collections
+          acc = collections.defaultdict(list)
           for f in sorted(glob.glob("res/*/*.txt")):
               s = open(f, encoding="utf-8").read()
-              opp = f.split("match_")[1][:-4]
+              opp = f.split("match_")[1].rsplit("_", 1)[0]
               me = re.search(r"\smy_ai\s+([\d.]+)%\s+([+-][\d.]+)\s+([\d.]+)s", s)
               op = re.search(r"\s" + re.escape(opp) + r"\s+[\d.]+%\s+[+-][\d.]+\s+([\d.]+)s", s)
-              print(f"| {opp} | {me.group(1)}% | {me.group(2)} | {me.group(3)}s / {op.group(1) if op else '?'}s |")
+              acc[opp].append((float(me.group(1)), float(me.group(2)), float(me.group(3)), float(op.group(1))))
+          print("| 相手 | 局数 | my_ai の勝率 | 平均石差 | 平均思考時間 my_ai / 相手 |")
+          print("|---|---|---|---|---|")
+          for opp, L in sorted(acc.items()):
+              n = len(L)
+              print(f"| {opp} | {20*n} | {sum(x[0] for x in L)/n:.1f}% | {sum(x[1] for x in L)/n:+.1f} | {sum(x[2] for x in L)/n:.2f}s / {sum(x[3] for x in L)/n:.2f}s |")
           PY
