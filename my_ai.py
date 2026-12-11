@@ -1,27 +1,5 @@
-"""スロースタート AI: 最初の方は詰めが甘いが、途中から本気を出す AI。
-
-    python play.py
-
-仕様書 (A-7_33%メガネ) に基づく。探索エンジンはこのファイルに入っている。
-学習した点数表 strong_ai_weights.bin をこのファイルと同じフォルダ (無ければ今のフォルダ) に置くと使い、
-無ければ手作りの評価だけで打つ (このファイル 1 つでも動く。点数表があると強い)。
-このファイルは train/build_my_ai.py で strong_ai.py と strong_ai_weights.bin から作っている。
-- 普通の手 (normal) から強い手 (strong) に移行する。
-  切り替えるのは、自分の手番が random[1-5] + 3 回目 (4〜8 手目のどこか) になったとき。
-- normal のとき:
-    * 角の周り (X 打ち・C 打ち) には打たない (それしか無いときは除く)。
-    * 打てる手を全部読んで評価し、最悪の手を除外してから、評価値が 0 に近い手を選ぶ
-      (序盤で勝負が決まらないよう、互角を保つ)。NORMAL_POLICY = "plus" で 0 以上で一番小さい手
-      (200 局の比較で勝率 46.5%、強くならなかった)、"median" で中央値の手を選ぶ。
-    * 最善手以外も正確に評価する (NORMAL_TIME_LIMIT 秒)。
-- strong のとき: strong_ai.py と同じ選び方 (反復深化 αβ + Multi-ProbCut + 学習した評価、
-  残り ENDGAME_EMPTIES マス以下は勝ち負けの読み切り)。
-- 角 [0,0] [0,7] [7,0] [7,7] に打てるなら、どちらのモードでも優先して取る。
-- 毎手、コマンドプロンプトに次の内容を出力する (VERBOSE):
-    相手が打った手と返したコマの数 (パスも)、自分の手番とモード、
-    置ける場所ごとの「返すコマの数・評価値・種類・判定」の一覧、選んだ手と理由。
-"""
-
+# スロースタート AI (my_ai.py)。仕組みの説明は仕様書「スロースタートAI（my_ai.py）仕様書」にまとめてある。
+# このファイルは train/build_my_ai.py で生成する (直接書き換えず、build_my_ai.py か strong_ai.py を直す)。
 import random
 import sys
 
@@ -35,9 +13,6 @@ SWITCH_OFFSET = 3
 VERBOSE = True              # 状況を詳しく出力する
 REFERENCE_TIME_LIMIT = 0.2  # strong のとき、表示用の参考値を読む時間 (秒)。手の選び方には使わない
 
-# ======================================================================
-# 探索エンジン (strong_ai.py と同じ)
-# ======================================================================
 import math
 import time
 
@@ -46,8 +21,7 @@ TIME_LIMIT = 3.0
 # 残りの空きマスがこれ以下なら、勝ち負けを最後まで読み切る (間に合わなければ普通に読んだ手)
 ENDGAME_EMPTIES = 20
 ENDGAME_TIME_LIMIT = 10.0
-# 学習した評価 (my_ai_weights.bin) を使うか。False なら手作りの評価
-# (2 万局で学習した版は、手作りの評価の版に 200 局で 43% と負け越したので、今は使わない)
+# 学習した評価 (strong_ai_weights.bin) を使うか。False なら手作りの評価
 USE_LEARNED = True  # GPU で学習した点数表 (strong_ai_weights.bin) を使う。手作り版に 0.3 秒 61.5%・1 秒 55%
 
 # --- Multi-ProbCut ---
@@ -64,14 +38,12 @@ MPC_PARAMS = {
     (7, 0): (1.039, -16.7, 160.5), (7, 1): (1.129, -0.3, 235.7), (7, 2): (1.182, 70.7, 519.7),
     (8, 0): (1.05, 25.0, 159.2), (8, 1): (1.138, 34.6, 242.0), (8, 2): (1.202, 75.4, 563.4),
 }
-# 深さ 9 以上は深さ 8 の係数を使う (同じ偶奇の浅い深さで読む)
 for _d in range(9, 31):
     for _st in range(3):
         MPC_PARAMS[(_d, _st)] = MPC_PARAMS[(8 if _d % 2 == 0 else 7, _st)]
 
 
 def mpc_shallow_depth(depth):
-    """深さ depth の代わりに読む浅い深さ (偶奇をそろえる)。"""
     return max(1, depth - 2 * ((depth + 3) // 4))
 
 
@@ -116,9 +88,6 @@ except AttributeError:
 
 
 # --- 学習した評価 (8x8 のみ) ---------------------------------------------
-# 盤面を 8 通りに回転・反転して、それぞれから「形 (パターン)」を取り出す。
-# 形ごとに、3 進数 (空き 0 / 自分 1 / 相手 2) で番号を付け、学習した点数表を引いて合計する。
-# 点数表は train/fit.py で作り、my_ai_weights.bin に保存してある。無ければ手作りの評価を使う。
 
 WEIGHTS_FILE = "strong_ai_weights.bin"  # train/fit_gpu.py で作る
 N_PHASES = 6  # 空きマス 1-10, 11-20, ..., 51-60 で別々の点数表を使う
@@ -146,7 +115,6 @@ _DIAG_MUL = 0x0101010101010101
 
 
 def _transpose(x):
-    """8x8 ビットボードを対角線で折り返す (x, y) → (y, x)。"""
     t = 0x0F0F0F0F00000000 & (x ^ (x << 28))
     x ^= t ^ (t >> 28)
     t = 0x3333000033330000 & (x ^ (x << 14))
@@ -157,7 +125,6 @@ def _transpose(x):
 
 
 def pattern_features(p, o):
-    """局面 (手番側 p, 相手 o) に含まれる形の番号の一覧 (点数表の添字)。"""
     T = _TER
     R = _REV
     out = []
@@ -187,7 +154,6 @@ def phase_of(empties):
 
 
 def load_learned_weights(path=None):
-    """学習した点数表を読む。無ければ None。"""
     import array
     import os
     import zlib
@@ -209,7 +175,6 @@ _learned_cache = []
 
 
 class Engine:
-    """盤の大きさ (H 行 x W 列) ごとに作る探索エンジン。"""
 
     def __init__(self, h, w):
         self.h, self.w = h, w
@@ -324,13 +289,11 @@ class Engine:
         self.learned = None
         if h == 8 and w == 8 and USE_LEARNED:
             if not _learned_cache:
-                _learned_cache.append(_load_weights_near())  # 同じフォルダの点数表を使う (無ければ手作りの評価)
+                _learned_cache.append(_load_weights_near())
             self.learned = _learned_cache[0]
 
-    # --- 盤の操作 ---
 
     def moves(self, p, o):
-        """手番側 p の合法手 (ビット集合)。"""
         empty = ~(p | o) & self.full
         mv = 0
         for s, m in self.ldirs:
@@ -352,7 +315,6 @@ class Engine:
         return mv
 
     def flips(self, p, o, b):
-        """p が b に打ったときに裏返る石。"""
         f = 0
         for s, m in self.ldirs:
             t = (b << s) & m & o
@@ -384,7 +346,6 @@ class Engine:
             r |= (x >> s) & m
         return r
 
-    # --- 評価 ---
 
     def final_score(self, p, o):
         pc = _popcount(p)
@@ -397,11 +358,6 @@ class Engine:
         return (pc - oc) * EXACT_SCALE
 
     def evaluate(self, p, o, mp=None):
-        """手番側 p から見た評価値 (石 1 個 ≒ 100)。
-
-        石数そのものは数えない (中盤に石を取りすぎると、打てる場所がなくなって負けるため)。
-        石数は終盤の読み切りで初めて考える。
-        """
         pc_ = _popcount
         w = WEIGHTS
         occupied = p | o
@@ -413,23 +369,18 @@ class Engine:
         cp = pc_(mp)
         co = pc_(mo)
 
-        # 着手可能数: 自分の打てる場所が多く、相手の打てる場所が少ないほど良い
         score = w["mob"] * (cp - co) / (cp + co + 2) + w["mob_lin"] * (cp - co)
-        # 隅に打てるかどうか
         score += w["corner_move"] * (pc_(mp & self.corner_mask) - pc_(mo & self.corner_mask))
 
-        # 潜在的な着手可能数: 相手の石に接する空きマスが多いほど、後で打てる場所が増える
         pmp = pc_(empty & self.neighbors(o))
         pmo = pc_(empty & self.neighbors(p))
         score += w["pmob"] * (pmp - pmo) / (pmp + pmo + 2)
 
-        # 開放度: 空きマスに接している自分の石は少ないほど良い
         around_empty = self.neighbors(empty)
         fp = pc_(p & around_empty)
         fo = pc_(o & around_empty)
         score += w["front"] * (fo - fp) / (fp + fo + 1)
 
-        # 隅・X 打ち・C 打ち・隅からつながる辺の確定石
         stable_p = 0
         stable_o = 0
         for cb, xb, cmask, path_h, path_v in self.corner_info:
@@ -450,7 +401,6 @@ class Engine:
                         else:
                             break
             else:
-                # 隅が空いているのに X / C に石があるのは危険
                 if xb & p:
                     score -= w["x"]
                 elif xb & o:
@@ -462,7 +412,6 @@ class Engine:
         score += w["disc"] * (pc_(p) - pc_(o))
 
         if self.learned is not None:
-            # 手作りの評価を土台にして、形ごとの学習した補正を足す
             W = self.learned[phase_of(self.n - pc_(occupied))]
             s = W[I_BIAS] + W[I_MOB] * (cp - co) + W[I_BASE] * score / 100
             s += sum(map(W.__getitem__, pattern_features(p, o)))
@@ -470,7 +419,6 @@ class Engine:
         return int(score)
 
     def hand_evaluate(self, p, o):
-        """手作りの評価だけ (学習用)。"""
         learned, self.learned = self.learned, None
         try:
             return self.evaluate(p, o)
@@ -478,7 +426,6 @@ class Engine:
             self.learned = learned
 
     def stable_edges(self, p, o):
-        """辺の確定石 (隅からつながる同じ色の石、埋まりきった辺の石)。(p の確定石, o の確定石)。"""
         sp = so = 0
         for cb, _, _, path_h, path_v in self.corner_info:
             if cb & p:
@@ -505,7 +452,6 @@ class Engine:
                 so |= line & o
         return sp, so
 
-    # --- 探索 ---
 
     def order(self, p, o, mv, depth, tt_move):
         bits = []
@@ -517,14 +463,13 @@ class Engine:
             return bits
         prio = self.prio
         if depth >= 3:
-            # 相手の着手可能数が少なくなる手から読む (速さ優先の並べ替え)
             keyed = []
             for b in bits:
                 f = self.flips(p, o, b)
                 np_ = p | b | f
                 no = o & ~f
                 empty_after = ~(np_ | no) & self.full
-                pot = _popcount(self.neighbors(np_) & empty_after)  # 自分の石に接する空きマス (少ないほど良い)
+                pot = _popcount(self.neighbors(np_) & empty_after)
                 k = _popcount(self.moves(no, np_)) * 8 + pot - prio[b] * 6
                 if b == tt_move:
                     k = -INF
@@ -573,7 +518,6 @@ class Engine:
                     if alpha >= beta:
                         return val
 
-        # Multi-ProbCut: 浅く読んだ値から、深く読んでも窓の外になりそうなら読まずに返す
         if self.use_mpc and depth >= MPC_MIN_DEPTH and -MPC_GUARD < alpha and beta < MPC_GUARD:
             prm = MPC_PARAMS.get((depth, mpc_stage(self.n - _popcount(p | o))))
             if prm is not None:
@@ -619,7 +563,6 @@ class Engine:
         return best
 
     def solve(self, p, o, alpha, beta, passed, empties):
-        """終盤の読み切り専用の探索 (評価関数を使わず、最後まで打って石差を返す)。"""
         self.nodes += 1
         if (self.nodes & 1023) == 0 and time.perf_counter() > self.deadline:
             raise _Timeout
@@ -632,7 +575,6 @@ class Engine:
             f = self.flips(p, o, mv)
             return self.final_score(p | mv | f, o & ~f)
 
-        # 確定石による枝刈り: 相手の確定石が W 個なら、自分の石差は最大でも 64 - 2W
         if empties >= 6:
             sp, so = self.stable_edges(p, o)
             upper = (self.n - 2 * _popcount(so)) * EXACT_SCALE
@@ -651,7 +593,7 @@ class Engine:
             if e is not None:
                 d, flag, val, bm = e
                 tt_move = bm
-                if d >= 100:  # 読み切り済みの値
+                if d >= 100:
                     if flag == _EXACT:
                         return val
                     if flag == _LOWER:
@@ -663,7 +605,7 @@ class Engine:
                         return val
 
         if empties >= 6:
-            moves = self.order(p, o, mv, 3, tt_move)  # 相手の打てる場所が少なくなる手から
+            moves = self.order(p, o, mv, 3, tt_move)
         else:
             moves = []
             prio = self.prio
@@ -671,7 +613,6 @@ class Engine:
                 b = mv & -mv
                 mv ^= b
                 moves.append(b)
-            # 残りが少ないときは準偶数理論: 空きが奇数の区画の手を先に読む
             empty = ~(p | o) & self.full
             quad_of = self.quad_of
             moves.sort(key=lambda b: (-(_popcount(empty & quad_of[b]) & 1), -prio[b]))
@@ -709,7 +650,6 @@ class Engine:
         return best
 
     def iterate(self, p, o, root, max_depth, start, budget):
-        """反復深化。(最善手, 並べ替えた手の一覧) を返す。時間切れなら、それまでの最善手。"""
         self.deadline = start + budget
         best = root[0]
         for depth in range(1, max_depth + 1):
@@ -738,7 +678,7 @@ class Engine:
             best = cur_best
             root.sort(key=lambda b: -scores[b])
             if time.perf_counter() - start > budget * 0.6:
-                break  # 次の深さは間に合わない見込み
+                break
         return best, root
 
     def choose(self, p, o, legal):
@@ -756,11 +696,9 @@ class Engine:
             best, _ = self.iterate(p, o, root, empties, start, TIME_LIMIT)
             return best
 
-        # 終盤: 少しだけ普通に読んで手の順番を決めてから、勝ち負けを最後まで読み切る
         best, root = self.iterate(p, o, root, min(empties, 8), start, ENDGAME_TIME_LIMIT * 0.15)
         self.deadline = start + ENDGAME_TIME_LIMIT
         try:
-            # 窓を (-1 石, +1 石) にしぼると「勝ち・引き分け・負け」だけが速く分かる
             s = EXACT_SCALE
             alpha, beta = -s, s
             win_or_draw = 0
@@ -778,11 +716,11 @@ class Engine:
                     alpha = v
                     win_or_draw = b
                     if v >= beta:
-                        break  # 勝ちが確定する手が見つかった
+                        break
             if win_or_draw:
                 best = win_or_draw
         except _Timeout:
-            pass  # 読み切れなければ、普通に読んだ最善手を使う
+            pass
         return best
 
 
@@ -798,8 +736,6 @@ _weights_status = ["まだ読んでいない"]
 
 
 def _load_weights_near():
-    """点数表 (strong_ai_weights.bin) を、このファイルと同じフォルダ、無ければ今のフォルダから読む。
-    見つからない・壊れているときは None を返し、手作りの評価だけで打つ。"""
     import os
 
     dirs = []
@@ -824,15 +760,6 @@ def _load_weights_near():
     return None
 
 def _strong_get_action(board, moves):
-    """次の一手を返す。
-
-    board: 盤面。board[y][x] で、自分の石 = 1、相手の石 = -1、空き = 0。
-           (黒番でも白番でも、自分の石が 1 になるようにそろえて渡されます)
-    moves: 今打てる場所の一覧。[[x, y], [x, y], ...]
-           x は列 (左から 0, 1, 2, ...)、y は行 (上から 0, 1, 2, ...)。
-
-    戻り値: moves の中の 1 つ ([x, y])。
-    """
     if len(moves) == 1:
         return moves[0]
     try:
@@ -863,12 +790,7 @@ def _strong_get_action(board, moves):
     return moves[0]
 
 
-# ======================================================================
-# スロースタート AI
-# ======================================================================
-
 class _State:
-    """1 局の間だけ覚えておくこと。"""
 
     def __init__(self):
         self.reset()
@@ -884,7 +806,6 @@ _state = _State()
 
 
 def _log(msg=""):
-    """コマンドプロンプトに出力する。表示できない文字は ? に置き換えて、止まらないようにする。"""
     if not VERBOSE:
         return
     try:
@@ -899,7 +820,6 @@ def _corner_squares(w, h):
 
 
 def _near_corner_squares(w, h):
-    """角の周り: 角が空いているかに関係なく、角に隣接する X 打ち・C 打ちのマス。"""
     near = set()
     for cx, cy in _corner_squares(w, h):
         for dx in (-1, 0, 1):
@@ -927,7 +847,6 @@ def _xy(b, w):
 
 
 def _to_disc(v):
-    """探索の値を「石何個分」に直す (読み切った値は実際の石差)。"""
     return v / EXACT_SCALE if abs(v) >= MPC_GUARD else v / 100
 
 
@@ -939,7 +858,6 @@ def _get_engine(h, w):
 
 
 def _report_opponent(eng, p, o, w):
-    """前の自分の手からの変化を見て、相手が打った手を出力する。"""
     if _state.after is None:
         _log("  相手の手: (この対局で最初の自分の手番)")
         return
@@ -963,7 +881,6 @@ def _report_opponent(eng, p, o, w):
 
 
 def _w(s):
-    """表示幅 (全角は 2)。"""
     import unicodedata
     return sum(2 if unicodedata.east_asian_width(ch) in "WFA" else 1 for ch in s)
 
@@ -977,14 +894,12 @@ def _lj(s, n):
 
 
 def _print_table(rows):
-    """置ける場所の一覧を表にして出力する。rows: [(手, 返すコマ, 評価値の文字, 種類, 判定), ...]"""
     _log("    手       返すコマ   評価値      種類        判定")
     for mv, fl, ev, kind, verdict in rows:
         _log(f"    [{mv[0]},{mv[1]}]    {fl:>3}      {ev:>8}    {kind:<8}    {verdict}")
 
 
 def _evaluate_all(eng, p, o, cand_bits, time_limit, max_depth=None):
-    """候補の手を全部、窓を狭めずに読んで正確に評価する。時間内 (かつ max_depth 以内) に読み終えた一番深い値を返す。"""
     start = time.perf_counter()
     eng.deadline = start + time_limit
     empties = eng.n - (p | o).bit_count()
@@ -999,8 +914,8 @@ def _evaluate_all(eng, p, o, cand_bits, time_limit, max_depth=None):
             break
         prev, scores, depth_done = scores, cur, depth
         if time.perf_counter() - start > time_limit * 0.4:
-            break  # 次の深さは間に合わない見込み
-    if not scores:  # 1 手分も読めなかったときは、局面の評価だけで決める
+            break
+    if not scores:
         for b in cand_bits:
             f = eng.flips(p, o, b)
             scores[b] = -eng.evaluate(o & ~f, p | b | f)
@@ -1008,15 +923,12 @@ def _evaluate_all(eng, p, o, cand_bits, time_limit, max_depth=None):
 
 
 def _even_odd_avg(v, v_prev):
-    """読みの深さが偶数か奇数かで評価値が上下にぶれる (最後に打った側が 2〜3 石分有利に見える) ので、
-    1 手浅い読みの値と平均して打ち消す。読み切った値はそのまま使う。"""
     if v_prev is None or abs(v) >= MPC_GUARD or abs(v_prev) >= MPC_GUARD:
         return _to_disc(v)
     return _to_disc((v + v_prev) / 2)
 
 
 def _strong_midgame(eng, p, o, legal_bits):
-    """strong 用 (中盤): strong_ai の反復深化と同じ手順で選ぶ。(手, 各手の値, 読んだ深さ, 秒) を返す。"""
     start = time.perf_counter()
     eng.deadline = start + STRONG_TIME_LIMIT
     eng.nodes = 0
@@ -1025,7 +937,7 @@ def _strong_midgame(eng, p, o, legal_bits):
     root = eng.order(p, o, legal_bits, 3, 0)
     empties = eng.n - (p | o).bit_count()
     best, scores, depth_done = root[0], {}, 0
-    prev_best_v = None  # 1 手浅い読みでの最善の値 (偶数・奇数のぶれを打ち消す表示用)
+    prev_best_v = None
     for depth in range(1, empties + 1):
         cur_best, cur = 0, {}
         try:
@@ -1062,7 +974,7 @@ def _choose(board, moves):
     h, w = len(board), len(board[0])
     discs = sum(1 for row in board for c in row if c != 0)
     if discs < _state.last_discs or discs <= 5:
-        _state.reset()  # 新しい対局が始まった
+        _state.reset()
     _state.last_discs = discs
     _state.turn += 1
     mode = "normal" if _state.turn < _state.switch_at else "strong"
@@ -1107,7 +1019,6 @@ def _choose(board, moves):
         b, sc, depth, sec = _strong_midgame(eng, p, o, legal_bits)
         m = _xy(b, w)
         nodes = eng.nodes
-        # 表示用の参考値: 本番の探索は最善手以外の正確な値を残さないので、全部の手を浅めに正確に読み直す
         ref_depth = max(1, min(4, depth - 2))
         ref, ref_done = _evaluate_all(eng, p, o, [bit(c) for c in moves], REFERENCE_TIME_LIMIT, ref_depth)
         best_v = sc.get(b)
@@ -1124,7 +1035,6 @@ def _choose(board, moves):
              f"浅い読み: 全部の手を {ref_done} 手先と 1 手浅い読みの平均で読み直した参考値で、手の選び方には使わない)")
         return m, f"本気モード: strong_ai と同じ探索でいちばん良い手 ({sec:.1f} 秒、読んだ局面 {nodes})"
 
-    # --- normal ---
     cand = [c for c in moves if tuple(c) not in near]
     note = ""
     if not cand:
@@ -1135,7 +1045,7 @@ def _choose(board, moves):
     worst = min(sc.values())
     keep = [c for c in cand if sc[tuple(c)] > worst] if len(cand) >= 2 else cand
     if not keep:
-        keep = cand  # 全部同じ評価値なら何も外さない
+        keep = cand
     if NORMAL_POLICY == "median":
         ordered = sorted(keep, key=lambda c: sc[tuple(c)])
         m = ordered[len(ordered) // 2]
@@ -1171,15 +1081,8 @@ def _choose(board, moves):
 
 
 def get_action(board, moves):
-    """次の一手を返す。
-
-    board: 盤面。board[y][x] で、自分の石 = 1、相手の石 = -1、空き = 0。
-    moves: 今打てる場所の一覧。[[x, y], [x, y], ...]
-    戻り値: moves の中の 1 つ ([x, y])。
-    """
     h, w = len(board), len(board[0])
     m, reason = _choose(board, moves)
-    # 打った直後の局面を覚えておく (次の手番で、相手が何を打ったかを調べるため)
     eng = _get_engine(h, w)
     p, o = _to_bits(board, w, h)
     b = 1 << (m[1] * w + m[0])

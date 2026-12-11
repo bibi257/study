@@ -22,8 +22,7 @@ TIME_LIMIT = 3.0
 # 残りの空きマスがこれ以下なら、勝ち負けを最後まで読み切る (間に合わなければ普通に読んだ手)
 ENDGAME_EMPTIES = 20
 ENDGAME_TIME_LIMIT = 10.0
-# 学習した評価 (my_ai_weights.bin) を使うか。False なら手作りの評価
-# (2 万局で学習した版は、手作りの評価の版に 200 局で 43% と負け越したので、今は使わない)
+# 学習した評価 (strong_ai_weights.bin) を使うか。False なら手作りの評価
 USE_LEARNED = True  # GPU で学習した点数表 (strong_ai_weights.bin) を使う。手作り版に 0.3 秒 61.5%・1 秒 55%
 
 # --- Multi-ProbCut ---
@@ -94,7 +93,7 @@ except AttributeError:
 # --- 学習した評価 (8x8 のみ) ---------------------------------------------
 # 盤面を 8 通りに回転・反転して、それぞれから「形 (パターン)」を取り出す。
 # 形ごとに、3 進数 (空き 0 / 自分 1 / 相手 2) で番号を付け、学習した点数表を引いて合計する。
-# 点数表は train/fit.py で作り、my_ai_weights.bin に保存してある。無ければ手作りの評価を使う。
+# 点数表は train/fit_gpu.py で作り、strong_ai_weights.bin に保存してある。無ければ手作りの評価を使う。
 
 WEIGHTS_FILE = "strong_ai_weights.bin"  # train/fit_gpu.py で作る
 N_PHASES = 6  # 空きマス 1-10, 11-20, ..., 51-60 で別々の点数表を使う

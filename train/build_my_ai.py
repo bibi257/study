@@ -418,6 +418,71 @@ def get_action(board, moves):
 '''
 
 
+FILE_HEADER = "# スロースタート AI (my_ai.py)。仕組みの説明は仕様書「スロースタートAI（my_ai.py）仕様書」にまとめてある。\n# このファイルは train/build_my_ai.py で生成する (直接書き換えず、build_my_ai.py か strong_ai.py を直す)。\n"
+
+
+def _strip_explanations(src):
+    """変数・設定値の説明のコメントだけ残し、処理の説明 (docstring・処理の前のコメント) は消す。
+    消した説明は仕様書の「コードの詳細」に移してある。"""
+    import ast
+    import io
+    import tokenize
+
+    lines = src.splitlines()
+    drop = set()
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node):
+            d = node.body[0]
+            drop.update(range(d.lineno - 1, d.end_lineno))
+
+    def is_assign(code):
+        code = code.strip()
+        if code.startswith(("if ", "elif ", "for ", "while ", "return", "break", "pass", "continue")):
+            return False
+        return ("=" in code and not code.startswith("==")) or code.startswith('"')
+
+    def next_code(i):
+        j = i + 1
+        while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
+            j += 1
+        return lines[j] if j < len(lines) else ""
+
+    in_func = set()  # 処理の中 (__init__ 以外の関数の中) の行。ここのコメントは処理の説明なので消す
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name not in ("__init__", "reset"):
+            in_func.update(range(node.lineno - 1, node.end_lineno))
+    method_notes = ("# 盤面を 8 通り", "# 形ごとに、3 進数", "# 点数表は train/")  # 処理の説明 (変数の説明ではない)
+
+    cut = {}
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type != tokenize.COMMENT:
+            continue
+        i, col = tok.start[0] - 1, tok.start[1]
+        code = lines[i][:col]
+        if "noqa" in tok.string:
+            continue
+        if i in in_func or tok.string.startswith(method_notes):
+            if code.strip():
+                cut[i] = code.rstrip()
+            else:
+                drop.add(i)
+        elif code.strip():  # 行末のコメント: 代入 (変数の説明) なら残す
+            if not is_assign(code):
+                cut[i] = code.rstrip()
+        elif not is_assign(next_code(i)):  # 行全体のコメント: 次の行が代入なら変数の説明として残す
+            drop.add(i)
+    out = []
+    for i, line in enumerate(lines):
+        if i in drop:
+            continue
+        out.append(cut.get(i, line))
+    text = "\n".join(out) + "\n"
+    while "\n\n\n\n" in text:
+        text = text.replace("\n\n\n\n", "\n\n\n")
+    return FILE_HEADER + text.lstrip("\n")
+
+
 def main():
     src = (ROOT / "strong_ai.py").read_text(encoding="utf-8")
     start = src.index("import math\n")
@@ -433,6 +498,7 @@ def main():
                 "TIME_LIMIT = STRONG_TIME_LIMIT\n"
                 "ENDGAME_TIME_LIMIT = STRONG_ENDGAME_TIME_LIMIT\n")
     out = HEADER + engine.rstrip() + "\n" + override + EMBEDDED_LOADER + strong_get_action.rstrip() + "\n" + SLOW_START + footer
+    out = _strip_explanations(out)
     (ROOT / "my_ai.py").write_text(out, encoding="utf-8")
     print(f"my_ai.py を作りました ({len(out.encode('utf-8')) // 1024} KB。点数表 strong_ai_weights.bin は同じフォルダに置く)")
 
