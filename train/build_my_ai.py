@@ -27,7 +27,8 @@ HEADER = '''"""スロースタート AI: 最初の方は詰めが甘いが、途
   切り替えるのは、自分の手番が random[1-5] + 3 回目 (4〜8 手目のどこか) になったとき。
 - normal のとき:
     * 角の周り (X 打ち・C 打ち) には打たない (それしか無いときは除く)。
-    * 打てる手を全部読んで評価し、最悪の手を除外してから、評価値が 0 に近い手を選ぶ
+    * 打てる手を全部読んで評価し、最悪の手を除外してから、評価値が ±NORMAL_RANDOM_RANGE 以内の手があれば
+      その中からランダムに選ぶ。無ければ評価値が 0 に近い手を選ぶ
       (序盤で勝負が決まらないよう、互角を保つ)。NORMAL_POLICY = "plus" で 0 以上で一番小さい手
       (200 局の比較で勝率 46.5%、強くならなかった)、"median" で中央値の手を選ぶ。
     * 最善手以外も正確に評価する (NORMAL_TIME_LIMIT 秒)。
@@ -44,6 +45,7 @@ import sys
 
 # --- スロースタート AI の設定 ---
 NORMAL_POLICY = "zero"      # "zero": 評価値が 0 に近い手 / "plus": 0 以上で一番小さい手 / "median": 中央値の手
+NORMAL_RANDOM_RANGE = 5.0   # normal のとき、評価値がこの範囲 (±石数) の手があればその中からランダムに選ぶ。0 で使わない
 NORMAL_TIME_LIMIT = 1.0     # normal のときに全部の手を評価する時間 (秒)
 STRONG_TIME_LIMIT = 2.0     # strong のとき、中盤に読む時間 (秒)
 STRONG_ENDGAME_TIME_LIMIT = 5.0  # strong のとき、残り 20 マス以下で読み切る時間の上限 (秒)
@@ -364,7 +366,11 @@ def _choose(board, moves):
     keep = [c for c in cand if sc[tuple(c)] > worst] if len(cand) >= 2 else cand
     if not keep:
         keep = cand  # 全部同じ評価値なら何も外さない
-    if NORMAL_POLICY == "median":
+    near_zero = [c for c in keep if abs(sc[tuple(c)]) <= NORMAL_RANDOM_RANGE] if NORMAL_RANDOM_RANGE > 0 else []
+    if near_zero:
+        m = random.choice(near_zero)
+        why = f"評価値が ±{NORMAL_RANDOM_RANGE:g} 以内の {len(near_zero)} 手からランダム"
+    elif NORMAL_POLICY == "median":
         ordered = sorted(keep, key=lambda c: sc[tuple(c)])
         m = ordered[len(ordered) // 2]
         why = "評価値が中央値の手"
@@ -388,6 +394,8 @@ def _choose(board, moves):
             verdict = "除外 (角の周り)"
         elif c not in keep:
             verdict = "除外 (最悪の手)"
+        elif c in near_zero:
+            verdict = f"候補 (±{NORMAL_RANDOM_RANGE:g} 以内)"
         else:
             verdict = "候補"
         rows.append((c, flips[tuple(c)], "-" if v is None else f"{v:+.1f}", kind(c), verdict))
