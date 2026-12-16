@@ -22,8 +22,7 @@ TIME_LIMIT = 3.0
 # 残りの空きマスがこれ以下なら、勝ち負けを最後まで読み切る (間に合わなければ普通に読んだ手)
 ENDGAME_EMPTIES = 20
 ENDGAME_TIME_LIMIT = 10.0
-# 学習した評価 (my_ai_weights.bin) を使うか。False なら手作りの評価
-# (2 万局で学習した版は、手作りの評価の版に 200 局で 43% と負け越したので、今は使わない)
+# 学習した評価 (strong_ai_weights.bin) を使うか。False なら手作りの評価
 USE_LEARNED = True  # GPU で学習した点数表 (strong_ai_weights.bin) を使う。手作り版に 0.3 秒 61.5%・1 秒 55%
 
 # --- Multi-ProbCut ---
@@ -94,10 +93,10 @@ except AttributeError:
 # --- 学習した評価 (8x8 のみ) ---------------------------------------------
 # 盤面を 8 通りに回転・反転して、それぞれから「形 (パターン)」を取り出す。
 # 形ごとに、3 進数 (空き 0 / 自分 1 / 相手 2) で番号を付け、学習した点数表を引いて合計する。
-# 点数表は train/fit.py で作り、my_ai_weights.bin に保存してある。無ければ手作りの評価を使う。
+# 点数表は train/fit_gpu.py で作り、strong_ai_weights.bin に保存してある。無ければ手作りの評価を使う。
 
 WEIGHTS_FILE = "strong_ai_weights.bin"  # train/fit_gpu.py で作る
-N_PHASES = 6  # 空きマス 1-10, 11-20, ..., 51-60 で別々の点数表を使う
+N_PHASES = 12  # 空きマス 1-5, 6-10, ..., 56-60 で別々の点数表を使う
 
 _TER = [0] * 1024  # 2 進数のビット列 → 同じ位置に 1 が立った 3 進数
 for _i in range(1024):
@@ -111,7 +110,11 @@ P_R1 = P_C33 + 3 ** 9       # 2 行目
 P_R2 = P_R1 + 3 ** 8        # 3 行目
 P_R3 = P_R2 + 3 ** 8        # 4 行目
 P_DIAG = P_R3 + 3 ** 8      # 対角線
-N_PATTERN = P_DIAG + 3 ** 8
+P_D7 = P_DIAG + 3 ** 8      # 短い対角線 (7 マス)
+P_D6 = P_D7 + 3 ** 7        # 短い対角線 (6 マス)
+P_D5 = P_D6 + 3 ** 6        # 短い対角線 (5 マス)
+P_D4 = P_D5 + 3 ** 5        # 短い対角線 (4 マス)
+N_PATTERN = P_D4 + 3 ** 4
 I_MOB = N_PATTERN           # 着手可能数の差の係数
 I_BIAS = N_PATTERN + 1      # 定数項
 I_BASE = N_PATTERN + 2      # 手作りの評価 (石単位) の係数
@@ -119,6 +122,10 @@ N_WEIGHTS = N_PATTERN + 3   # 1 段階あたりの重みの数
 
 _DIAG_MASK = 0x8040201008040201
 _DIAG_MUL = 0x0101010101010101
+_D7_MASK = sum(1 << (9 * _i + 1) for _i in range(7))  # 対角線の 1 つ右上の斜めの列
+_D6_MASK = sum(1 << (9 * _i + 2) for _i in range(6))
+_D5_MASK = sum(1 << (9 * _i + 3) for _i in range(5))
+_D4_MASK = sum(1 << (9 * _i + 4) for _i in range(4))
 
 
 def _transpose(x):
@@ -155,11 +162,118 @@ def pattern_features(p, o):
             A = int.from_bytes(a, "little")
             B = int.from_bytes(b, "little")
             ap(P_DIAG + T[(A & _DIAG_MASK) * _DIAG_MUL >> 56 & 255] + 2 * T[(B & _DIAG_MASK) * _DIAG_MUL >> 56 & 255])
+            ap(P_D7 + T[(A & _D7_MASK) * _DIAG_MUL >> 57 & 127] + 2 * T[(B & _D7_MASK) * _DIAG_MUL >> 57 & 127])
+            ap(P_D6 + T[(A & _D6_MASK) * _DIAG_MUL >> 58 & 63] + 2 * T[(B & _D6_MASK) * _DIAG_MUL >> 58 & 63])
+            ap(P_D5 + T[(A & _D5_MASK) * _DIAG_MUL >> 59 & 31] + 2 * T[(B & _D5_MASK) * _DIAG_MUL >> 59 & 31])
+            ap(P_D4 + T[(A & _D4_MASK) * _DIAG_MUL >> 60 & 15] + 2 * T[(B & _D4_MASK) * _DIAG_MUL >> 60 & 15])
     return out
 
 
+# 対称な形の点数をまとめた表 (評価を速くするため)。
+# pattern_features は 8 通りの回転・反転ごとに 7 種類の形を取り出す (56 回)。
+# 辺・2〜4 行目は左右反転、隅の 3x3 は対角線での折り返し、対角線はその両方で同じマスを読むだけなので、
+# 同じマスを読む形の点数を前もって足しておき、30 回だけ引けば同じ合計になる。
+_FAST_TYPES = ((P_EDGE, 10), (P_C25, 10), (P_C33, 9), (P_R1, 8), (P_R2, 8), (P_R3, 8), (P_DIAG, 8),
+               (P_D7, 7), (P_D6, 6), (P_D5, 5), (P_D4, 4))
+_fast_cache = {}
+
+
+def _fast_maps():
+    """形の種類ごとに (表の先頭, [同じマスを読む形ごとの番号の対応表]) を作る。"""
+    base = pattern_features(0, 0)
+    sq = [dict() for _ in base]  # 何番目の形の、何桁目が、どのマスか
+    for s in range(64):
+        for k, (a, b) in enumerate(zip(base, pattern_features(1 << s, 0))):
+            if a != b:
+                d, v = 0, b - a
+                while v > 1:
+                    d, v = d + 1, v // 3
+                sq[k][d] = s
+    maps = []
+    for t, (off, n) in enumerate(_FAST_TYPES):
+        rep = t  # 1 回目 (回転・反転なし) のこの種類の形を代表にする
+        members = [k for k in range(len(base)) if k % len(_FAST_TYPES) == t and set(sq[k].values()) == set(sq[rep].values())]
+        perms = []
+        for k in members:
+            inv = {s: d for d, s in sq[k].items()}
+            perms.append([3 ** inv[sq[rep][d]] for d in range(n)])
+        tabs = []
+        for pw in perms:
+            tab = [0]
+            for d in range(n):  # 下の桁から 1 桁ずつ増やす
+                step = pw[d]
+                tab = [x + v * step for v in range(3) for x in tab]
+            tabs.append(tab)
+        maps.append((off, tabs))
+    return maps
+
+
+def _fast_tables(learned):
+    """学習した点数表から、対称な形をまとめた表を段階ごとに作る。"""
+    key = id(learned)
+    if key not in _fast_cache:
+        maps = _fast_maps()
+        out = []
+        for W in learned:
+            ph = []
+            for off, tabs in maps:
+                if len(tabs) == 1:
+                    ph.append(W[off:off + len(tabs[0])])
+                else:
+                    ph.append([sum(W[off + t[i]] for t in tabs) for i in range(len(tabs[0]))])
+            out.append(ph)
+        _fast_cache.clear()
+        _fast_cache[key] = (learned, out)
+    return _fast_cache[key][1]
+
+
+def _pattern_sum(F, p, o):
+    """sum(W[i] for i in pattern_features(p, o)) と同じ値を、まとめた表 F で速く求める。"""
+    T = _TER
+    R = _REV
+    E, C25, C33, R1, R2, R3, D, D7, D6, D5, D4 = F
+    M = _DIAG_MUL
+    s = 0.0
+    first = True
+    for P, O in ((p, o), (_transpose(p), _transpose(o))):
+        pb = P.to_bytes(8, "little")
+        ob = O.to_bytes(8, "little")
+        pv = pb[::-1]
+        ov = ob[::-1]
+        for a, b in ((pb, ob), (pv, ov)):
+            a0, a1, a2, a3 = a[0], a[1], a[2], a[3]
+            b0, b1, b2, b3 = b[0], b[1], b[2], b[3]
+            s += (E[T[a0 | (a1 & 2) << 7 | (a1 & 64) << 3] + 2 * T[b0 | (b1 & 2) << 7 | (b1 & 64) << 3]]
+                  + C25[T[(a0 & 31) | (a1 & 31) << 5] + 2 * T[(b0 & 31) | (b1 & 31) << 5]]
+                  + R1[T[a1] + 2 * T[b1]] + R2[T[a2] + 2 * T[b2]] + R3[T[a3] + 2 * T[b3]])
+            if first:
+                A = int.from_bytes(a, "little")
+                B = int.from_bytes(b, "little")
+                s += (C33[T[(a0 & 7) | (a1 & 7) << 3 | (a2 & 7) << 6] + 2 * T[(b0 & 7) | (b1 & 7) << 3 | (b2 & 7) << 6]]
+                      + D[T[(A & _DIAG_MASK) * M >> 56 & 255] + 2 * T[(B & _DIAG_MASK) * M >> 56 & 255]]
+                      + D7[T[(A & _D7_MASK) * M >> 57 & 127] + 2 * T[(B & _D7_MASK) * M >> 57 & 127]]
+                      + D6[T[(A & _D6_MASK) * M >> 58 & 63] + 2 * T[(B & _D6_MASK) * M >> 58 & 63]]
+                      + D5[T[(A & _D5_MASK) * M >> 59 & 31] + 2 * T[(B & _D5_MASK) * M >> 59 & 31]]
+                      + D4[T[(A & _D4_MASK) * M >> 60 & 15] + 2 * T[(B & _D4_MASK) * M >> 60 & 15]])
+        for a, b in ((pb.translate(R), ob.translate(R)), (pv.translate(R), ov.translate(R))):
+            a0, a1 = a[0], a[1]
+            b0, b1 = b[0], b[1]
+            s += C25[T[(a0 & 31) | (a1 & 31) << 5] + 2 * T[(b0 & 31) | (b1 & 31) << 5]]
+            if first:
+                a2, b2 = a[2], b[2]
+                A = int.from_bytes(a, "little")
+                B = int.from_bytes(b, "little")
+                s += (C33[T[(a0 & 7) | (a1 & 7) << 3 | (a2 & 7) << 6] + 2 * T[(b0 & 7) | (b1 & 7) << 3 | (b2 & 7) << 6]]
+                      + D7[T[(A & _D7_MASK) * M >> 57 & 127] + 2 * T[(B & _D7_MASK) * M >> 57 & 127]]
+                      + D6[T[(A & _D6_MASK) * M >> 58 & 63] + 2 * T[(B & _D6_MASK) * M >> 58 & 63]]
+                      + D5[T[(A & _D5_MASK) * M >> 59 & 31] + 2 * T[(B & _D5_MASK) * M >> 59 & 31]]
+                      + D4[T[(A & _D4_MASK) * M >> 60 & 15] + 2 * T[(B & _D4_MASK) * M >> 60 & 15]])
+        first = False
+    return s
+
+
 def phase_of(empties):
-    return min(N_PHASES - 1, max(0, (empties - 1) // 10))
+    return min(N_PHASES - 1, max(0, (empties - 1) // 5))
 
 
 def load_learned_weights(path=None):
@@ -272,6 +386,8 @@ class Engine:
         self.prio = prio
 
         self.tt = {}
+        self.ecache = {}  # 評価値の控え (局面 → 評価値)
+        self.ecache_src = None  # 控えを作ったときの点数表
         self.nodes = 0
         self.deadline = 0.0
 
@@ -378,6 +494,14 @@ class Engine:
         石数そのものは数えない (中盤に石を取りすぎると、打てる場所がなくなって負けるため)。
         石数は終盤の読み切りで初めて考える。
         """
+        learned = self.learned
+        if learned is not None:
+            if self.ecache_src is not learned or len(self.ecache) > 2000000:
+                self.ecache = {}
+                self.ecache_src = learned
+            v = self.ecache.get((p, o))
+            if v is not None:
+                return v
         pc_ = _popcount
         w = WEIGHTS
         occupied = p | o
@@ -439,10 +563,13 @@ class Engine:
 
         if self.learned is not None:
             # 手作りの評価を土台にして、形ごとの学習した補正を足す
-            W = self.learned[phase_of(self.n - pc_(occupied))]
+            ph = phase_of(self.n - pc_(occupied))
+            W = self.learned[ph]
             s = W[I_BIAS] + W[I_MOB] * (cp - co) + W[I_BASE] * score / 100
-            s += sum(map(W.__getitem__, pattern_features(p, o)))
-            return int(s * 100)
+            s += _pattern_sum(_fast_tables(self.learned)[ph], p, o)
+            v = int(s * 100)
+            self.ecache[(p, o)] = v  # 同じ局面を何度も評価しないよう覚えておく (探索で 2〜3 割が同じ局面)
+            return v
         return int(score)
 
     def hand_evaluate(self, p, o):

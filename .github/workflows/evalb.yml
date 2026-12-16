@@ -1,0 +1,107 @@
+# 評価の形を変えた版 (短い対角線 4 種類を足し、段階を 6 → 12 に細かく) を学び直し、今の版と対戦させる。
+# 学び直した点数表と結果は evalb-results ブランチに保存する。
+name: evalb
+on:
+  push:
+    branches: [evalb]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: PyTorch (CPU 版) を入れる
+        run: |
+          pip install -q numpy
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+      - name: これまでのデータを集める
+        run: |
+          mkdir -p alldata train/data tmp
+          cp data/base/*.bin alldata/
+          git fetch -q origin selfplay-results rl-results
+          git archive origin/selfplay-results results | tar -x -C tmp
+          cp tmp/results/*.bin alldata/
+          git archive origin/rl-results data | tar -x -C tmp
+          find tmp/data -name '*.bin' -exec cp {} alldata/ \;
+          ls alldata | wc -l
+          du -sh alldata
+      - name: 学び直す (CPU)
+        run: python train/fit_gpu.py --device cpu --epochs 20 --data alldata/*.bin --out cand_weights.bin | tee fit_log.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cand
+          path: |
+            cand_weights.bin
+            fit_log.txt
+  match:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cand
+          path: cand_art
+      - name: 新しい形の版と今の版を 20 局対戦させる
+        run: |
+          mkdir -p cand
+          cp strong_ai.py cand/cand_ai.py
+          cp cand_art/cand_weights.bin cand/strong_ai_weights.bin
+          python ais/tournament.py --players cand/cand_ai.py champ/champ_ai.py \
+            --games 20 --time 1.0 --opening 2 --workers "$(nproc)" | tee "match_${{ matrix.shard }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: match-${{ matrix.shard }}
+          path: match_${{ matrix.shard }}.txt
+  summary:
+    needs: match
+    if: always() && needs.match.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: res
+      - name: 集計して evalb-results ブランチに保存
+        run: |
+          python3 - <<'PY' | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+          import re, glob
+          rows = []
+          for f in sorted(glob.glob("res/match-*/*.txt")):
+              s = open(f, encoding="utf-8").read()
+              m = re.search(r"cand_ai\S*\s+([\d.]+)%\s+([+-][\d.]+)\s+([\d.]+)s", s)
+              c = re.search(r"champ_ai\S*\s+[\d.]+%\s+[+-][\d.]+\s+([\d.]+)s", s)
+              if m:
+                  rows.append((float(m.group(1)), float(m.group(2)), float(m.group(3)), float(c.group(1)) if c else 0))
+          n = len(rows)
+          print(f"新しい形の版の勝率: {sum(r[0] for r in rows)/max(n,1):.1f}% ({20*n} 局)  平均石差 {sum(r[1] for r in rows)/max(n,1):+.1f}  "
+                f"平均思考時間 {sum(r[2] for r in rows)/max(n,1):.2f}s / 今の版 {sum(r[3] for r in rows)/max(n,1):.2f}s")
+          print()
+          print("学習の記録 (最後の 8 行):")
+          print("```")
+          print("".join(open("res/cand/fit_log.txt", encoding="utf-8").readlines()[-8:]))
+          print("```")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q --orphan evalb-results
+          git rm -rfq --cached . > /dev/null
+          mkdir -p /tmp/keep && cp res/cand/* summary.md /tmp/keep/ && git clean -fdxq
+          cp /tmp/keep/* . && cp res/match-*/*.txt . 2>/dev/null || true
+          git add -f cand_weights.bin fit_log.txt summary.md match_*.txt
+          git commit -qm "評価の形を変えた版: 学び直しと対戦の結果"
+          git push -qf origin evalb-results
