@@ -24,7 +24,7 @@ SWITCH_RANDOM = (1, 5)           # 本気へ切り替える手番の乱数範囲
 SWITCH_OFFSET = 3                # 切り替え手番の基準値 (1〜5 + 3 = 4〜8手目)
 VERBOSE = True                   # True なら探索状況や候補手一覧を標準出力へ詳しく表示する
 REFERENCE_TIME_LIMIT = 0.2       # strong 中盤で表示用の浅い読みに使う時間 (秒)。手選択には使わない
-ENDGAME_EMPTIES = 20             # 残り空きマスがこの数以下なら終盤の完全読み切りに切り替える
+ENDGAME_EMPTIES = 18             # 残り空きマスがこの数以下なら終盤の完全読み切りに切り替える
 USE_LEARNED = True               # 学習済み点数表 (strong_ai_weights.bin) を使うか (False なら手作り評価のみ)
 USE_MPC = True                   # Multi-ProbCut による前向き枝刈りを使うか
 WEIGHTS_FILE = "strong_ai_weights.bin"
@@ -511,6 +511,8 @@ class OthelloEngine:
         # 探索状態・キャッシュ
         self.transposition_table = {}
         self.eval_cache = {}
+        self.killer_moves = {}    # 残りの深さ → その深さで枝を切った手 (新しい順に 2 つ)
+        self.history_scores = {}  # 手のビット → 枝を切った回数の重み (深さの 2 乗の合計)
         self.nodes = 0
         self.deadline = 0.0
 
@@ -713,6 +715,8 @@ class OthelloEngine:
             return move_bits
 
         square_priority = self.square_priority
+        history_scores = self.history_scores
+        killers = self.killer_moves.get(depth, ())
         if depth >= 3:
             bit_count = int.bit_count
             scored_moves = []
@@ -723,14 +727,18 @@ class OthelloEngine:
                 empty_after = ~(next_my | next_opp) & self.full_mask
                 frontier_after = bit_count(self.get_neighbors(next_my) & empty_after)
                 opp_mob_after = bit_count(self.get_legal_moves(next_opp, next_my))
-                sort_key = opp_mob_after * 8 + frontier_after - square_priority[move_bit] * 6
+                sort_key = (opp_mob_after * 8 + frontier_after - square_priority[move_bit] * 6
+                            - min(history_scores.get(move_bit, 0) >> 6, 24))
                 if move_bit == tt_best_move:
                     sort_key = -INF
+                elif move_bit in killers:
+                    sort_key -= 1000
                 scored_moves.append((sort_key, move_bit))
             scored_moves.sort()
             return [move_bit for _, move_bit in scored_moves]
 
-        move_bits.sort(key=lambda bit: -square_priority[bit])
+        move_bits.sort(key=lambda bit: (bit not in killers,
+                                        -square_priority[bit] - min(history_scores.get(bit, 0) >> 6, 24) / 6))
         if tt_best_move in move_bits:
             move_bits.remove(tt_best_move)
             move_bits.insert(0, tt_best_move)
@@ -805,6 +813,12 @@ class OthelloEngine:
                 if score > alpha:
                     alpha = score
                     if alpha >= beta:
+                        killers = self.killer_moves.get(depth)
+                        if killers is None:
+                            self.killer_moves[depth] = [move_bit]
+                        elif killers[0] != move_bit:
+                            self.killer_moves[depth] = [move_bit, killers[0]]
+                        self.history_scores[move_bit] = self.history_scores.get(move_bit, 0) + depth * depth
                         break
 
         if depth >= 2:
@@ -996,6 +1010,8 @@ class OthelloEngine:
         self.nodes = 0
         if len(self.transposition_table) > MAX_TT_ENTRIES:
             self.transposition_table.clear()
+        self.killer_moves = {}
+        self.history_scores = {bit: score >> 1 for bit, score in self.history_scores.items()}
 
         empties = self.num_squares - (my_bits | opp_bits).bit_count()
         ordered_moves = self.order_moves(my_bits, opp_bits, legal_mask, 3, 0)
@@ -1011,6 +1027,8 @@ class OthelloEngine:
         self.nodes = 0
         if len(self.transposition_table) > MAX_TT_ENTRIES:
             self.transposition_table.clear()
+        self.killer_moves = {}
+        self.history_scores = {bit: score >> 1 for bit, score in self.history_scores.items()}
 
         ordered_moves = self.order_moves(my_bits, opp_bits, legal_mask, 3, 0)
         if len(ordered_moves) == 1:

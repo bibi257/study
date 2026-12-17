@@ -20,7 +20,7 @@ import time
 # 1 手あたりの考える時間 (秒)。サーバー側に制限は無いので好みで調整してください。
 TIME_LIMIT = 3.0
 # 残りの空きマスがこれ以下なら、勝ち負けを最後まで読み切る (間に合わなければ普通に読んだ手)
-ENDGAME_EMPTIES = 20
+ENDGAME_EMPTIES = 18
 ENDGAME_TIME_LIMIT = 10.0
 # 学習した評価 (strong_ai_weights.bin) を使うか。False なら手作りの評価
 USE_LEARNED = True  # GPU で学習した点数表 (strong_ai_weights.bin) を使う。手作り版に 0.3 秒 61.5%・1 秒 55%
@@ -362,6 +362,8 @@ class Engine:
         self.prio = prio
 
         self.tt = {}
+        self.killers = {}  # 残りの深さ → 枝を切った手 (新しい順に 2 つ)
+        self.history = {}  # 手 (ビット) → 枝を切った回数の重み (深さの 2 乗)
         self.ecache = {}  # 評価値の控え (局面 → 評価値)
         self.ecache_src = None  # 控えを作ったときの点数表
         self.nodes = 0
@@ -595,6 +597,8 @@ class Engine:
         if len(bits) <= 1:
             return bits
         prio = self.prio
+        hist = self.history
+        kl = self.killers.get(depth, ())
         if depth >= 3:
             # 相手の着手可能数が少なくなる手から読む (速さ優先の並べ替え)
             keyed = []
@@ -604,13 +608,15 @@ class Engine:
                 no = o & ~f
                 empty_after = ~(np_ | no) & self.full
                 pot = _popcount(self.neighbors(np_) & empty_after)  # 自分の石に接する空きマス (少ないほど良い)
-                k = _popcount(self.moves(no, np_)) * 8 + pot - prio[b] * 6
+                k = _popcount(self.moves(no, np_)) * 8 + pot - prio[b] * 6 - min(hist.get(b, 0) >> 6, 24)
                 if b == tt_move:
                     k = -INF
+                elif b in kl:
+                    k -= 1000  # 同じ深さで枝を切った手は、置換表の手の次に読む
                 keyed.append((k, b))
             keyed.sort()
             return [b for _, b in keyed]
-        bits.sort(key=lambda b: -prio[b])
+        bits.sort(key=lambda b: (b not in kl, -prio[b] - min(hist.get(b, 0) >> 6, 24) / 6))
         if tt_move in bits:
             bits.remove(tt_move)
             bits.insert(0, tt_move)
@@ -685,6 +691,12 @@ class Engine:
                 if v > alpha:
                     alpha = v
                     if alpha >= beta:
+                        kl = self.killers.get(depth)
+                        if kl is None:
+                            self.killers[depth] = [b]
+                        elif kl[0] != b:
+                            self.killers[depth] = [b, kl[0]]
+                        self.history[b] = self.history.get(b, 0) + depth * depth
                         break
 
         if depth >= 2:
@@ -826,6 +838,8 @@ class Engine:
         self.nodes = 0
         if len(self.tt) > 2_000_000:
             self.tt.clear()
+        self.killers = {}
+        self.history = {b: v >> 1 for b, v in self.history.items()}  # 前の手番の統計は半分に
 
         root = self.order(p, o, legal, 3, 0)
         if len(root) == 1:
