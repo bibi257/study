@@ -1,1200 +1,1384 @@
-# スロースタート AI (my_ai.py)。仕組みの説明は仕様書「スロースタートAI（my_ai.py）仕様書」にまとめてある。
-# このファイルは train/build_my_ai.py で生成する (直接書き換えず、build_my_ai.py か strong_ai.py を直す)。
+# スロースタート AI (my_ai.py)。処理の説明は仕様書「スロースタートAI（my_ai.py）仕様書」にまとめてある。
+# 点数表 strong_ai_weights.bin を同じフォルダに置くと学習した評価を使う (無くても動く)。
+
+import array
+import math
+import os
 import random
 import sys
-
-# --- スロースタート AI の設定 ---
-NORMAL_POLICY = "zero"      # "zero": 評価値が 0 に近い手 / "plus": 0 以上で一番小さい手 / "median": 中央値の手
-NORMAL_RANDOM_RANGE = 5.0   # normal のとき、評価値がこの範囲 (±石数) の手があればその中からランダムに選ぶ。0 で使わない
-NORMAL_TIME_LIMIT = 1.0     # normal のときに全部の手を評価する時間 (秒)
-STRONG_TIME_LIMIT = 2.0     # strong のとき、中盤に読む時間 (秒)
-STRONG_ENDGAME_TIME_LIMIT = 5.0  # strong のとき、残り 20 マス以下で読み切る時間の上限 (秒)
-SWITCH_RANDOM = (1, 5)      # 切り替える手番 = random[1-5] + SWITCH_OFFSET
-SWITCH_OFFSET = 3
-VERBOSE = True              # 状況を詳しく出力する
-REFERENCE_TIME_LIMIT = 0.2  # strong のとき、表示用の参考値を読む時間 (秒)。手の選び方には使わない
-
-import math
 import time
+import unicodedata
+import zlib
 
-# 1 手あたりの考える時間 (秒)。サーバー側に制限は無いので好みで調整してください。
-TIME_LIMIT = 3.0
-# 残りの空きマスがこれ以下なら、勝ち負けを最後まで読み切る (間に合わなければ普通に読んだ手)
-ENDGAME_EMPTIES = 20
-ENDGAME_TIME_LIMIT = 10.0
-# 学習した評価 (strong_ai_weights.bin) を使うか。False なら手作りの評価
-USE_LEARNED = True  # GPU で学習した点数表 (strong_ai_weights.bin) を使う。手作り版に 0.3 秒 61.5%・1 秒 55%
 
-# --- Multi-ProbCut ---
-USE_MPC = True
-MPC_T = 1.5          # 何σ外れたら切るか (大きいほど安全で、切れる枝が減る)
-MPC_MIN_DEPTH = 3    # この深さ以上の節点で使う
-# MPC_PARAMS[(深さ, 段階)] = (a, b, σ): 深い読みの値 ≈ a × 浅い読みの値 + b (誤差の標準偏差 σ)。
-# 段階は空きマス 45 以上 / 33〜44 / 32 以下。train/mpc_calibrate.py で測った値。
+# =============================================================================
+# 1. 設定値 (仕様書に記載された調整可能パラメータ)
+# =============================================================================
+
+NORMAL_POLICY = "zero"           # normal の選択方針: "zero"=0に近い手 / "plus"=0以上で最小 / "median"=中央値
+NORMAL_RANDOM_RANGE = 5.0        # normal で評価値が ±この範囲内の手からランダム選択 (0 で無効)
+NORMAL_TIME_LIMIT = 1.0          # normal で全候補手を評価する制限時間 (秒)
+STRONG_TIME_LIMIT = 2.0          # strong の中盤探索に使う制限時間 (秒)
+STRONG_ENDGAME_TIME_LIMIT = 5.0  # strong の終盤読み切りに使う制限時間の上限 (秒)
+SWITCH_RANDOM = (1, 5)           # 本気へ切り替える手番の乱数範囲 (SWITCH_OFFSET を足す)
+SWITCH_OFFSET = 3                # 切り替え手番の基準値 (1〜5 + 3 = 4〜8手目)
+VERBOSE = True                   # True なら探索状況や候補手一覧を標準出力へ詳しく表示する
+REFERENCE_TIME_LIMIT = 0.2       # strong 中盤で表示用の浅い読みに使う時間 (秒)。手選択には使わない
+ENDGAME_EMPTIES = 20             # 残り空きマスがこの数以下なら終盤の完全読み切りに切り替える
+USE_LEARNED = True               # 学習済み点数表 (strong_ai_weights.bin) を使うか (False なら手作り評価のみ)
+USE_MPC = True                   # Multi-ProbCut による前向き枝刈りを使うか
+WEIGHTS_FILE = "strong_ai_weights.bin"
+
+
+# =============================================================================
+# 2. 探索・評価アルゴリズムの定数
+# =============================================================================
+
+INF = 10 ** 9
+EXACT_SCALE = 100_000            # 終局時の正確な石差スコア倍率 (通常評価値より必ず大きくする)
+MPC_GUARD = EXACT_SCALE // 2     # 読み切りスコアが絡む探索窓では Multi-ProbCut を無効化する
+
+# 置換表 (Transposition Table) のエントリ種別・上限
+TT_EXACT = 0                     # 正確な評価値
+TT_LOWER_BOUND = 1               # 下界 (beta カット発生)
+TT_UPPER_BOUND = 2               # 上界 (alpha 未達)
+TT_EXACT_DEPTH = 100             # 終盤読み切り済みエントリを示す仮想深さ
+MAX_TT_ENTRIES = 2_000_000
+MAX_EVAL_CACHE_ENTRIES = 2_000_000
+TIME_CHECK_NODE_MASK = 1023      # 1024 ノードごとにタイムアウトを確認する
+
+# Multi-ProbCut (MPC) のパラメータ
+MPC_SIGMA_THRESHOLD = 1.5        # 予測値から何σ外れたら枝刈りするか (大きいほど安全)
+MPC_MIN_DEPTH = 3                # MPC を適用する最小探索深さ
+MPC_MAX_DEPTH = 30               # MPC を適用する最大探索深さ
+
+# MPC_PARAMS[(深さ, 段階)] = (傾き a, 切片 b, 標準偏差 σ)
+# 深い探索の評価値 ≈ a * 浅い探索の評価値 + b (段階: 空きマス 45以上=0, 33〜44=1, 32以下=2)
 MPC_PARAMS = {
     (3, 0): (0.977, -49.2, 205.2), (3, 1): (1.092, -83.8, 211.5), (3, 2): (1.124, -81.1, 430.6),
-    (4, 0): (0.987, 23.6, 162.7), (4, 1): (1.082, 61.3, 183.7), (4, 2): (1.095, 62.3, 366.0),
-    (5, 0): (0.988, -56.3, 238.4), (5, 1): (1.146, -98.0, 284.2), (5, 2): (1.22, -47.7, 621.0),
-    (6, 0): (1.004, 47.2, 204.2), (6, 1): (1.131, 88.9, 250.0), (6, 2): (1.203, 121.3, 560.4),
-    (7, 0): (1.039, -16.7, 160.5), (7, 1): (1.129, -0.3, 235.7), (7, 2): (1.182, 70.7, 519.7),
-    (8, 0): (1.05, 25.0, 159.2), (8, 1): (1.138, 34.6, 242.0), (8, 2): (1.202, 75.4, 563.4),
+    (4, 0): (0.987,  23.6, 162.7), (4, 1): (1.082,  61.3, 183.7), (4, 2): (1.095,  62.3, 366.0),
+    (5, 0): (0.988, -56.3, 238.4), (5, 1): (1.146, -98.0, 284.2), (5, 2): (1.220, -47.7, 621.0),
+    (6, 0): (1.004,  47.2, 204.2), (6, 1): (1.131,  88.9, 250.0), (6, 2): (1.203, 121.3, 560.4),
+    (7, 0): (1.039, -16.7, 160.5), (7, 1): (1.129,  -0.3, 235.7), (7, 2): (1.182,  70.7, 519.7),
+    (8, 0): (1.050,  25.0, 159.2), (8, 1): (1.138,  34.6, 242.0), (8, 2): (1.202,  75.4, 563.4),
 }
-for _d in range(9, 31):
-    for _st in range(3):
-        MPC_PARAMS[(_d, _st)] = MPC_PARAMS[(8 if _d % 2 == 0 else 7, _st)]
+
+# 手作り評価関数の重み (石 1 個分 ≒ 100)
+HANDCRAFTED_WEIGHTS = {
+    "mobility_ratio": 1500,   # 着手可能数の比率
+    "mobility_diff": 30,      # 着手可能数の差
+    "corner_move": 250,       # 角に打てる合法手の差
+    "potential_mob": 500,     # 潜在的な着手可能数 (相手の石に隣接する空きマス)
+    "frontier": 600,          # 開放度 (空きマスに隣接する石の少なさ)
+    "corner": 1000,           # 角を取っているボーナス
+    "x_square": 450,          # 角が空いた状態の X 打ちペナルティ
+    "c_square": 120,          # 角が空いた状態の C 打ちペナルティ
+    "stable_edge": 180,       # 角から連続する辺の確定石ボーナス
+    "disc_count": -5,         # 石数の差 (中盤は少ない方が有利になりやすい)
+}
 
 
-def mpc_shallow_depth(depth):
+class SearchTimeout(Exception):
+    pass
+
+
+def get_mpc_shallow_depth(depth):
     return max(1, depth - 2 * ((depth + 3) // 4))
 
 
-def mpc_stage(empties):
-    return 0 if empties >= 45 else (1 if empties >= 33 else 2)
-
-INF = 10 ** 9
-
-# 評価関数の重み (石 1 個 ≒ 100)
-WEIGHTS = {
-    "mob": 1500,        # 着手可能数の比
-    "mob_lin": 30,      # 着手可能数の差
-    "corner_move": 250, # 隅に打てる
-    "pmob": 500,        # 潜在的な着手可能数
-    "front": 600,       # 開放度
-    "corner": 1000,     # 隅を取っている
-    "x": 450,           # 隅が空いたままの X 打ち
-    "c": 120,           # 隅が空いたままの C 打ち
-    "stable": 180,      # 隅からつながる辺の確定石
-    "edge": 0,          # 辺の石 (取りに行くと弱い形になりやすいので 0)
-    "disc": -5,         # 石数 (中盤は少ないくらいが良い)
-}
-EXACT_SCALE = 100000  # 読み切った結果 (石差) は評価値よりも必ず大きくなるようにする
-MPC_GUARD = EXACT_SCALE // 2  # 窓がこれを超える (読み切りの値が絡む) ときは MPC を使わない
-
-_EXACT, _LOWER, _UPPER = 0, 1, 2
-
-
-class _Timeout(Exception):
-    pass
-
-
-def _popcount(x):
-    return bin(x).count("1")
-
-
-try:
-    (0).bit_count()
-    _popcount = int.bit_count  # noqa: F811  (Python 3.10 以上なら速い方を使う)
-except AttributeError:
-    pass
-
-
-# --- 学習した評価 (8x8 のみ) ---------------------------------------------
-
-WEIGHTS_FILE = "strong_ai_weights.bin"  # train/fit_gpu.py で作る
-N_PHASES = 6  # 空きマス 1-10, 11-20, ..., 51-60 で別々の点数表を使う
-
-_TER = [0] * 1024  # 2 進数のビット列 → 同じ位置に 1 が立った 3 進数
-for _i in range(1024):
-    _TER[_i] = sum(3 ** _k for _k in range(10) if _i >> _k & 1)
-_REV = bytes(int(format(_i, "08b")[::-1], 2) for _i in range(256))  # 1 行の左右反転
-
-P_EDGE = 0                  # 辺 + X 2 個 (10 マス)
-P_C25 = P_EDGE + 3 ** 10    # 隅の 2x5 (10 マス)
-P_C33 = P_C25 + 3 ** 10     # 隅の 3x3 (9 マス)
-P_R1 = P_C33 + 3 ** 9       # 2 行目
-P_R2 = P_R1 + 3 ** 8        # 3 行目
-P_R3 = P_R2 + 3 ** 8        # 4 行目
-P_DIAG = P_R3 + 3 ** 8      # 対角線
-N_PATTERN = P_DIAG + 3 ** 8
-I_MOB = N_PATTERN           # 着手可能数の差の係数
-I_BIAS = N_PATTERN + 1      # 定数項
-I_BASE = N_PATTERN + 2      # 手作りの評価 (石単位) の係数
-N_WEIGHTS = N_PATTERN + 3   # 1 段階あたりの重みの数
-
-_DIAG_MASK = 0x8040201008040201
-_DIAG_MUL = 0x0101010101010101
-
-
-def _transpose(x):
-    t = 0x0F0F0F0F00000000 & (x ^ (x << 28))
-    x ^= t ^ (t >> 28)
-    t = 0x3333000033330000 & (x ^ (x << 14))
-    x ^= t ^ (t >> 14)
-    t = 0x5500550055005500 & (x ^ (x << 7))
-    x ^= t ^ (t >> 7)
-    return x
-
-
-def pattern_features(p, o):
-    T = _TER
-    R = _REV
-    out = []
-    ap = out.append
-    for P, O in ((p, o), (_transpose(p), _transpose(o))):
-        pb = P.to_bytes(8, "little")
-        ob = O.to_bytes(8, "little")
-        pv = pb[::-1]
-        ov = ob[::-1]
-        for a, b in ((pb, ob), (pv, ov), (pb.translate(R), ob.translate(R)), (pv.translate(R), ov.translate(R))):
-            a0, a1, a2, a3 = a[0], a[1], a[2], a[3]
-            b0, b1, b2, b3 = b[0], b[1], b[2], b[3]
-            ap(T[a0 | (a1 & 2) << 7 | (a1 & 64) << 3] + 2 * T[b0 | (b1 & 2) << 7 | (b1 & 64) << 3])
-            ap(P_C25 + T[(a0 & 31) | (a1 & 31) << 5] + 2 * T[(b0 & 31) | (b1 & 31) << 5])
-            ap(P_C33 + T[(a0 & 7) | (a1 & 7) << 3 | (a2 & 7) << 6] + 2 * T[(b0 & 7) | (b1 & 7) << 3 | (b2 & 7) << 6])
-            ap(P_R1 + T[a1] + 2 * T[b1])
-            ap(P_R2 + T[a2] + 2 * T[b2])
-            ap(P_R3 + T[a3] + 2 * T[b3])
-            A = int.from_bytes(a, "little")
-            B = int.from_bytes(b, "little")
-            ap(P_DIAG + T[(A & _DIAG_MASK) * _DIAG_MUL >> 56 & 255] + 2 * T[(B & _DIAG_MASK) * _DIAG_MUL >> 56 & 255])
-    return out
-
-
-# 対称な形の点数をまとめた表 (評価を速くするため)。
-# pattern_features は 8 通りの回転・反転ごとに 7 種類の形を取り出す (56 回)。
-# 辺・2〜4 行目は左右反転、隅の 3x3 は対角線での折り返し、対角線はその両方で同じマスを読むだけなので、
-# 同じマスを読む形の点数を前もって足しておき、30 回だけ引けば同じ合計になる。
-_FAST_TYPES = ((P_EDGE, 10), (P_C25, 10), (P_C33, 9), (P_R1, 8), (P_R2, 8), (P_R3, 8), (P_DIAG, 8))
-_fast_cache = {}
-
-
-def _fast_maps():
-    base = pattern_features(0, 0)
-    sq = [dict() for _ in base]
-    for s in range(64):
-        for k, (a, b) in enumerate(zip(base, pattern_features(1 << s, 0))):
-            if a != b:
-                d, v = 0, b - a
-                while v > 1:
-                    d, v = d + 1, v // 3
-                sq[k][d] = s
-    maps = []
-    for t, (off, n) in enumerate(_FAST_TYPES):
-        rep = t
-        members = [k for k in range(len(base)) if k % 7 == t and set(sq[k].values()) == set(sq[rep].values())]
-        perms = []
-        for k in members:
-            inv = {s: d for d, s in sq[k].items()}
-            perms.append([3 ** inv[sq[rep][d]] for d in range(n)])
-        tabs = []
-        for pw in perms:
-            tab = [0]
-            for d in range(n):
-                step = pw[d]
-                tab = [x + v * step for v in range(3) for x in tab]
-            tabs.append(tab)
-        maps.append((off, tabs))
-    return maps
-
-
-def _fast_tables(learned):
-    key = id(learned)
-    if key not in _fast_cache:
-        maps = _fast_maps()
-        out = []
-        for W in learned:
-            ph = []
-            for off, tabs in maps:
-                if len(tabs) == 1:
-                    ph.append(W[off:off + len(tabs[0])])
-                else:
-                    ph.append([sum(W[off + t[i]] for t in tabs) for i in range(len(tabs[0]))])
-            out.append(ph)
-        _fast_cache.clear()
-        _fast_cache[key] = (learned, out)
-    return _fast_cache[key][1]
-
-
-def _pattern_sum(F, p, o):
-    T = _TER
-    R = _REV
-    E, C25, C33, R1, R2, R3, D = F
-    s = 0.0
-    first = True
-    for P, O in ((p, o), (_transpose(p), _transpose(o))):
-        pb = P.to_bytes(8, "little")
-        ob = O.to_bytes(8, "little")
-        pv = pb[::-1]
-        ov = ob[::-1]
-        for a, b in ((pb, ob), (pv, ov)):
-            a0, a1, a2, a3 = a[0], a[1], a[2], a[3]
-            b0, b1, b2, b3 = b[0], b[1], b[2], b[3]
-            s += (E[T[a0 | (a1 & 2) << 7 | (a1 & 64) << 3] + 2 * T[b0 | (b1 & 2) << 7 | (b1 & 64) << 3]]
-                  + C25[T[(a0 & 31) | (a1 & 31) << 5] + 2 * T[(b0 & 31) | (b1 & 31) << 5]]
-                  + R1[T[a1] + 2 * T[b1]] + R2[T[a2] + 2 * T[b2]] + R3[T[a3] + 2 * T[b3]])
-            if first:
-                A = int.from_bytes(a, "little")
-                B = int.from_bytes(b, "little")
-                s += (C33[T[(a0 & 7) | (a1 & 7) << 3 | (a2 & 7) << 6] + 2 * T[(b0 & 7) | (b1 & 7) << 3 | (b2 & 7) << 6]]
-                      + D[T[(A & _DIAG_MASK) * _DIAG_MUL >> 56 & 255] + 2 * T[(B & _DIAG_MASK) * _DIAG_MUL >> 56 & 255]])
-        for a, b in ((pb.translate(R), ob.translate(R)), (pv.translate(R), ov.translate(R))):
-            a0, a1 = a[0], a[1]
-            b0, b1 = b[0], b[1]
-            s += C25[T[(a0 & 31) | (a1 & 31) << 5] + 2 * T[(b0 & 31) | (b1 & 31) << 5]]
-            if first:
-                a2, b2 = a[2], b[2]
-                s += C33[T[(a0 & 7) | (a1 & 7) << 3 | (a2 & 7) << 6] + 2 * T[(b0 & 7) | (b1 & 7) << 3 | (b2 & 7) << 6]]
-        first = False
-    return s
-
-
-def phase_of(empties):
-    return min(N_PHASES - 1, max(0, (empties - 1) // 10))
-
-
-def load_learned_weights(path=None):
-    import array
-    import os
-    import zlib
-
-    if path is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), WEIGHTS_FILE)
-    if not os.path.exists(path):
+def get_mpc_params(depth, empties):
+    if depth < MPC_MIN_DEPTH or depth > MPC_MAX_DEPTH:
         return None
-    with open(path, "rb") as fh:
-        raw = zlib.decompress(fh.read())
-    arr = array.array("f")
-    arr.frombytes(raw)
-    if len(arr) != N_PHASES * N_WEIGHTS:
+    table_depth = depth if depth <= 8 else (8 if depth % 2 == 0 else 7)
+    stage = 0 if empties >= 45 else (1 if empties >= 33 else 2)
+    return MPC_PARAMS.get((table_depth, stage))
+
+
+# =============================================================================
+# 3. 学習済みパターン評価 (8x8 盤面専用)
+# =============================================================================
+
+NUM_PHASES = 6  # 空きマス 1-10, 11-20, ..., 51-60 の 6 段階で点数表を切り替える
+
+# 10 ビットの 2 進数を、同じ桁に 1 が立つ 3 進数へ変換するテーブル
+BIT_TO_TERNARY = [
+    sum(3 ** digit for digit in range(10) if (bits >> digit) & 1)
+    for bits in range(1024)
+]
+# 1 行 (8 ビット) を左右反転させる変換テーブル
+BYTE_BIT_REVERSE = bytes(int(format(byte_val, "08b")[::-1], 2) for byte_val in range(256))
+
+# 各パターンの重み配列内オフセット (3進数: 空き=0, 自分=1, 相手=2)
+OFFSET_EDGE = 0                           # 辺 8 マス + X 打ち 2 マス (10 マス)
+OFFSET_CORNER_2X5 = OFFSET_EDGE + 3 ** 10       # 角の 2x5 (10 マス)
+OFFSET_CORNER_3X3 = OFFSET_CORNER_2X5 + 3 ** 10 # 角の 3x3 (9 マス)
+OFFSET_ROW_2 = OFFSET_CORNER_3X3 + 3 ** 9       # 2 行目 (8 マス)
+OFFSET_ROW_3 = OFFSET_ROW_2 + 3 ** 8            # 3 行目 (8 マス)
+OFFSET_ROW_4 = OFFSET_ROW_3 + 3 ** 8            # 4 行目 (8 マス)
+OFFSET_DIAGONAL = OFFSET_ROW_4 + 3 ** 8         # 主対角線 (8 マス)
+NUM_PATTERN_WEIGHTS = OFFSET_DIAGONAL + 3 ** 8
+
+INDEX_MOBILITY = NUM_PATTERN_WEIGHTS      # 着手可能数の差の重み
+INDEX_BIAS = NUM_PATTERN_WEIGHTS + 1      # バイアス項
+INDEX_HANDCRAFTED = NUM_PATTERN_WEIGHTS + 2  # 手作り評価値 (石単位) の重み
+NUM_WEIGHTS_PER_PHASE = NUM_PATTERN_WEIGHTS + 3
+
+# 8x8 ビットボードの主対角線 8 マスを上位 1 バイトへ集約するための定数
+MAIN_DIAGONAL_MASK = 0x8040201008040201
+DIAGONAL_GATHER_MUL = 0x0101010101010101
+
+# 7 種類のパターンの (重みオフセット, マス数)
+PATTERN_SPECS = (
+    (OFFSET_EDGE, 10),
+    (OFFSET_CORNER_2X5, 10),
+    (OFFSET_CORNER_3X3, 9),
+    (OFFSET_ROW_2, 8),
+    (OFFSET_ROW_3, 8),
+    (OFFSET_ROW_4, 8),
+    (OFFSET_DIAGONAL, 8),
+)
+
+_weights_loaded = False
+_cached_learned_weights = None
+_weights_status_message = "まだ読んでいない"
+
+
+def transpose_bitboard(bits):
+    temp = 0x0F0F0F0F00000000 & (bits ^ (bits << 28))
+    bits ^= temp ^ (temp >> 28)
+    temp = 0x3333000033330000 & (bits ^ (bits << 14))
+    bits ^= temp ^ (temp >> 14)
+    temp = 0x5500550055005500 & (bits ^ (bits << 7))
+    bits ^= temp ^ (temp >> 7)
+    return bits
+
+
+def extract_pattern_indices(my_bits, opp_bits):
+    to_ternary = BIT_TO_TERNARY
+    reverse_row = BYTE_BIT_REVERSE
+    indices = []
+    append = indices.append
+
+    for cur_my, cur_opp in ((my_bits, opp_bits), (transpose_bitboard(my_bits), transpose_bitboard(opp_bits))):
+        my_rows = cur_my.to_bytes(8, "little")
+        opp_rows = cur_opp.to_bytes(8, "little")
+        my_rows_vflip = my_rows[::-1]
+        opp_rows_vflip = opp_rows[::-1]
+
+        orientations = (
+            (my_rows, opp_rows),
+            (my_rows_vflip, opp_rows_vflip),
+            (my_rows.translate(reverse_row), opp_rows.translate(reverse_row)),
+            (my_rows_vflip.translate(reverse_row), opp_rows_vflip.translate(reverse_row)),
+        )
+        for my_r, opp_r in orientations:
+            my_r0, my_r1, my_r2, my_r3 = my_r[0], my_r[1], my_r[2], my_r[3]
+            opp_r0, opp_r1, opp_r2, opp_r3 = opp_r[0], opp_r[1], opp_r[2], opp_r[3]
+
+            my_edge = my_r0 | ((my_r1 & 2) << 7) | ((my_r1 & 64) << 3)
+            opp_edge = opp_r0 | ((opp_r1 & 2) << 7) | ((opp_r1 & 64) << 3)
+            append(to_ternary[my_edge] + 2 * to_ternary[opp_edge])
+
+            my_c25 = (my_r0 & 31) | ((my_r1 & 31) << 5)
+            opp_c25 = (opp_r0 & 31) | ((opp_r1 & 31) << 5)
+            append(OFFSET_CORNER_2X5 + to_ternary[my_c25] + 2 * to_ternary[opp_c25])
+
+            my_c33 = (my_r0 & 7) | ((my_r1 & 7) << 3) | ((my_r2 & 7) << 6)
+            opp_c33 = (opp_r0 & 7) | ((opp_r1 & 7) << 3) | ((opp_r2 & 7) << 6)
+            append(OFFSET_CORNER_3X3 + to_ternary[my_c33] + 2 * to_ternary[opp_c33])
+
+            append(OFFSET_ROW_2 + to_ternary[my_r1] + 2 * to_ternary[opp_r1])
+            append(OFFSET_ROW_3 + to_ternary[my_r2] + 2 * to_ternary[opp_r2])
+            append(OFFSET_ROW_4 + to_ternary[my_r3] + 2 * to_ternary[opp_r3])
+
+            my_board_int = int.from_bytes(my_r, "little")
+            opp_board_int = int.from_bytes(opp_r, "little")
+            my_diag = ((my_board_int & MAIN_DIAGONAL_MASK) * DIAGONAL_GATHER_MUL >> 56) & 255
+            opp_diag = ((opp_board_int & MAIN_DIAGONAL_MASK) * DIAGONAL_GATHER_MUL >> 56) & 255
+            append(OFFSET_DIAGONAL + to_ternary[my_diag] + 2 * to_ternary[opp_diag])
+
+    return indices
+
+
+def build_symmetry_index_maps():
+    empty_indices = extract_pattern_indices(0, 0)
+    square_at_digit = [{} for _ in empty_indices]
+    for square in range(64):
+        single_indices = extract_pattern_indices(1 << square, 0)
+        for pattern_id, (base_idx, new_idx) in enumerate(zip(empty_indices, single_indices)):
+            if base_idx != new_idx:
+                digit = 0
+                diff = new_idx - base_idx
+                while diff > 1:
+                    digit += 1
+                    diff //= 3
+                square_at_digit[pattern_id][digit] = square
+
+    symmetry_maps = []
+    num_types = len(PATTERN_SPECS)
+    for type_id, (offset, num_cells) in enumerate(PATTERN_SPECS):
+        rep_squares = set(square_at_digit[type_id].values())
+        equivalent_ids = [
+            pattern_id
+            for pattern_id in range(len(empty_indices))
+            if pattern_id % num_types == type_id
+            and set(square_at_digit[pattern_id].values()) == rep_squares
+        ]
+
+        index_tables = []
+        for pattern_id in equivalent_ids:
+            digit_of_square = {sq: d for d, sq in square_at_digit[pattern_id].items()}
+            digit_weights = [3 ** digit_of_square[square_at_digit[type_id][d]] for d in range(num_cells)]
+            table = [0]
+            for step in digit_weights:
+                table = [val + state * step for state in range(3) for val in table]
+            index_tables.append(table)
+
+        symmetry_maps.append((offset, index_tables))
+    return symmetry_maps
+
+
+def build_merged_pattern_tables(learned_weights):
+    symmetry_maps = build_symmetry_index_maps()
+    merged_by_phase = []
+    for phase_weights in learned_weights:
+        phase_tables = []
+        for offset, index_tables in symmetry_maps:
+            table_size = len(index_tables[0])
+            if len(index_tables) == 1:
+                phase_tables.append(phase_weights[offset:offset + table_size])
+            else:
+                phase_tables.append([
+                    sum(phase_weights[offset + tbl[i]] for tbl in index_tables)
+                    for i in range(table_size)
+                ])
+        merged_by_phase.append(phase_tables)
+    return merged_by_phase
+
+
+def sum_pattern_scores(merged_tables, my_bits, opp_bits):
+    to_ternary = BIT_TO_TERNARY
+    reverse_row = BYTE_BIT_REVERSE
+    edge_tbl, c25_tbl, c33_tbl, row2_tbl, row3_tbl, row4_tbl, diag_tbl = merged_tables
+
+    total_score = 0.0
+    is_original_orientation = True
+
+    for cur_my, cur_opp in ((my_bits, opp_bits), (transpose_bitboard(my_bits), transpose_bitboard(opp_bits))):
+        my_rows = cur_my.to_bytes(8, "little")
+        opp_rows = cur_opp.to_bytes(8, "little")
+        my_rows_vflip = my_rows[::-1]
+        opp_rows_vflip = opp_rows[::-1]
+
+        for my_r, opp_r in ((my_rows, opp_rows), (my_rows_vflip, opp_rows_vflip)):
+            my_r0, my_r1, my_r2, my_r3 = my_r[0], my_r[1], my_r[2], my_r[3]
+            opp_r0, opp_r1, opp_r2, opp_r3 = opp_r[0], opp_r[1], opp_r[2], opp_r[3]
+
+            total_score += (
+                edge_tbl[
+                    to_ternary[my_r0 | ((my_r1 & 2) << 7) | ((my_r1 & 64) << 3)]
+                    + 2 * to_ternary[opp_r0 | ((opp_r1 & 2) << 7) | ((opp_r1 & 64) << 3)]
+                ]
+                + c25_tbl[
+                    to_ternary[(my_r0 & 31) | ((my_r1 & 31) << 5)]
+                    + 2 * to_ternary[(opp_r0 & 31) | ((opp_r1 & 31) << 5)]
+                ]
+                + row2_tbl[to_ternary[my_r1] + 2 * to_ternary[opp_r1]]
+                + row3_tbl[to_ternary[my_r2] + 2 * to_ternary[opp_r2]]
+                + row4_tbl[to_ternary[my_r3] + 2 * to_ternary[opp_r3]]
+            )
+            if is_original_orientation:
+                my_board_int = int.from_bytes(my_r, "little")
+                opp_board_int = int.from_bytes(opp_r, "little")
+                total_score += (
+                    c33_tbl[
+                        to_ternary[(my_r0 & 7) | ((my_r1 & 7) << 3) | ((my_r2 & 7) << 6)]
+                        + 2 * to_ternary[(opp_r0 & 7) | ((opp_r1 & 7) << 3) | ((opp_r2 & 7) << 6)]
+                    ]
+                    + diag_tbl[
+                        to_ternary[((my_board_int & MAIN_DIAGONAL_MASK) * DIAGONAL_GATHER_MUL >> 56) & 255]
+                        + 2 * to_ternary[((opp_board_int & MAIN_DIAGONAL_MASK) * DIAGONAL_GATHER_MUL >> 56) & 255]
+                    ]
+                )
+
+        for my_r, opp_r in (
+            (my_rows.translate(reverse_row), opp_rows.translate(reverse_row)),
+            (my_rows_vflip.translate(reverse_row), opp_rows_vflip.translate(reverse_row)),
+        ):
+            my_r0, my_r1 = my_r[0], my_r[1]
+            opp_r0, opp_r1 = opp_r[0], opp_r[1]
+            total_score += c25_tbl[
+                to_ternary[(my_r0 & 31) | ((my_r1 & 31) << 5)]
+                + 2 * to_ternary[(opp_r0 & 31) | ((opp_r1 & 31) << 5)]
+            ]
+            if is_original_orientation:
+                my_r2, opp_r2 = my_r[2], opp_r[2]
+                total_score += c33_tbl[
+                    to_ternary[(my_r0 & 7) | ((my_r1 & 7) << 3) | ((my_r2 & 7) << 6)]
+                    + 2 * to_ternary[(opp_r0 & 7) | ((opp_r1 & 7) << 3) | ((opp_r2 & 7) << 6)]
+                ]
+
+        is_original_orientation = False
+
+    return total_score
+
+
+def get_game_phase(empties):
+    return min(NUM_PHASES - 1, max(0, (empties - 1) // 10))
+
+
+def load_learned_weights():
+    global _weights_loaded, _cached_learned_weights, _weights_status_message
+    if _weights_loaded:
+        return _cached_learned_weights
+
+    _weights_loaded = True
+    search_dirs = []
+    try:
+        search_dirs.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    search_dirs.append(os.getcwd())
+
+    for directory in search_dirs:
+        path = os.path.join(directory, WEIGHTS_FILE)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "rb") as file_handle:
+                raw_bytes = zlib.decompress(file_handle.read())
+            float_array = array.array("f")
+            float_array.frombytes(raw_bytes)
+            if len(float_array) == NUM_PHASES * NUM_WEIGHTS_PER_PHASE:
+                _cached_learned_weights = [
+                    float_array[i * NUM_WEIGHTS_PER_PHASE:(i + 1) * NUM_WEIGHTS_PER_PHASE].tolist()
+                    for i in range(NUM_PHASES)
+                ]
+                _weights_status_message = f"学習した点数表を使う ({path})"
+                return _cached_learned_weights
+        except Exception:
+            pass
+        _weights_status_message = f"{path} が読めないので、手作りの評価だけで打つ"
         return None
-    return [arr[i * N_WEIGHTS:(i + 1) * N_WEIGHTS].tolist() for i in range(N_PHASES)]
+
+    _weights_status_message = f"{WEIGHTS_FILE} が見つからないので、手作りの評価だけで打つ (置くと強くなる)"
+    return None
 
 
-_learned_cache = []
+# =============================================================================
+# 4. ビットボード・スコア変換ヘルパー
+# =============================================================================
+
+def board_to_bitboards(board, width, height):
+    my_bits = 0
+    opp_bits = 0
+    for y in range(height):
+        row = board[y]
+        row_offset = y * width
+        for x in range(width):
+            cell = row[x]
+            if cell == 1:
+                my_bits |= 1 << (row_offset + x)
+            elif cell == -1:
+                opp_bits |= 1 << (row_offset + x)
+    return my_bits, opp_bits
 
 
-class Engine:
+def xy_to_bit(move, width):
+    return 1 << (move[1] * width + move[0])
 
-    def __init__(self, h, w):
-        self.h, self.w = h, w
-        n = h * w
-        self.n = n
-        full = (1 << n) - 1
-        self.full = full
 
-        def bit(x, y):
-            return 1 << (y * w + x)
+def bit_to_xy(move_bit, width):
+    square_index = move_bit.bit_length() - 1
+    return [square_index % width, square_index // width]
 
-        col0 = 0
-        col_last = 0
-        for y in range(h):
-            col0 |= bit(0, y)
-            col_last |= bit(w - 1, y)
 
-        # 8 方向のシフト量と、盤の端で折り返さないためのマスク
-        ldirs, rdirs = [], []
+def score_to_discs(score):
+    return score / EXACT_SCALE if abs(score) >= MPC_GUARD else score / 100
+
+
+def average_even_odd_score(score, prev_score):
+    if prev_score is None or abs(score) >= MPC_GUARD or abs(prev_score) >= MPC_GUARD:
+        return score_to_discs(score)
+    return score_to_discs((score + prev_score) / 2)
+
+
+# =============================================================================
+# 5. オセロ探索エンジン
+# =============================================================================
+
+class OthelloEngine:
+
+    def __init__(self, height, width):
+        self.height = height
+        self.width = width
+        self.num_squares = height * width
+        self.full_mask = (1 << self.num_squares) - 1
+
+        def square_bit(x, y):
+            return 1 << (y * width + x)
+
+        # 左右の端をまたいだシフトを防ぐための列マスク
+        left_col_mask = 0
+        right_col_mask = 0
+        for y in range(height):
+            left_col_mask |= square_bit(0, y)
+            right_col_mask |= square_bit(width - 1, y)
+
+        # 8 方向の (ビットシフト量, 折り返し防止マスク) を左シフトと右シフトに分けて保持
+        self.left_shift_dirs = []
+        self.right_shift_dirs = []
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 if dx == 0 and dy == 0:
                     continue
-                s = dy * w + dx
-                m = full
+                shift = dy * width + dx
+                wrap_mask = self.full_mask
                 if dx == 1:
-                    m &= ~col0
+                    wrap_mask &= ~left_col_mask
                 elif dx == -1:
-                    m &= ~col_last
-                if s > 0:
-                    ldirs.append((s, m))
+                    wrap_mask &= ~right_col_mask
+                if shift > 0:
+                    self.left_shift_dirs.append((shift, wrap_mask))
                 else:
-                    rdirs.append((-s, m))
-        self.ldirs = ldirs
-        self.rdirs = rdirs
+                    self.right_shift_dirs.append((-shift, wrap_mask))
 
-        # --- 評価用のマスク ---
-        corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+        # 4 つの角と、各角の X 打ち・C 打ち・辺に沿った確定石チェック経路
+        corner_coords = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
         self.corner_mask = 0
-        self.corner_info = []  # (隅のビット, X のビット, C のビット集合, 辺をたどる経路 2 本)
-        for cx, cy in corners:
-            sx = 1 if cx == 0 else -1
-            sy = 1 if cy == 0 else -1
-            cb = bit(cx, cy)
-            self.corner_mask |= cb
-            xb = bit(cx + sx, cy + sy)
-            cmask = bit(cx + sx, cy) | bit(cx, cy + sy)
-            path_h = [bit(cx + sx * i, cy) for i in range(w)]
-            path_v = [bit(cx, cy + sy * i) for i in range(h)]
-            self.corner_info.append((cb, xb, cmask, path_h, path_v))
+        self.corner_info = []
+        x_squares_mask = 0
+        c_squares_mask = 0
 
-        edge = 0
-        for x in range(w):
-            edge |= bit(x, 0) | bit(x, h - 1)
-        for y in range(h):
-            edge |= bit(0, y) | bit(w - 1, y)
-        c_all = 0
-        x_all = 0
-        for _, xb, cmask, _, _ in self.corner_info:
-            c_all |= cmask
-            x_all |= xb
-        self.edge_mask = edge & ~self.corner_mask & ~c_all
-        self.x_mask = x_all
-        self.c_mask = c_all
+        for cx, cy in corner_coords:
+            step_x = 1 if cx == 0 else -1
+            step_y = 1 if cy == 0 else -1
+            corner_bit = square_bit(cx, cy)
+            x_bit = square_bit(cx + step_x, cy + step_y)
+            c_mask = square_bit(cx + step_x, cy) | square_bit(cx, cy + step_y)
+            horiz_path = [square_bit(cx + step_x * i, cy) for i in range(width)]
+            vert_path = [square_bit(cx, cy + step_y * i) for i in range(height)]
 
-        # 手の並べ替え用の優先度 (大きいほど先に読む)
-        prio = {}
-        for y in range(h):
-            for x in range(w):
-                b = bit(x, y)
-                if b & self.corner_mask:
-                    p = 5
-                elif b & self.x_mask:
-                    p = 0
-                elif b & self.c_mask:
-                    p = 1
-                elif b & self.edge_mask:
-                    p = 3
-                elif x in (1, w - 2) or y in (1, h - 2):
-                    p = 1
+            self.corner_mask |= corner_bit
+            x_squares_mask |= x_bit
+            c_squares_mask |= c_mask
+            self.corner_info.append((corner_bit, x_bit, c_mask, horiz_path, vert_path))
+
+        # 角に隣接する 12 マス (X 打ち + C 打ち)
+        self.near_corner_mask = x_squares_mask | c_squares_mask
+
+        # 4 本の辺のマスク (確定石判定および優先度計算に使用)
+        top_edge = sum(square_bit(x, 0) for x in range(width))
+        bottom_edge = sum(square_bit(x, height - 1) for x in range(width))
+        left_edge = sum(square_bit(0, y) for y in range(height))
+        right_edge = sum(square_bit(width - 1, y) for y in range(height))
+        self.edge_lines = [top_edge, bottom_edge, left_edge, right_edge]
+        pure_edge_mask = (top_edge | bottom_edge | left_edge | right_edge) & ~self.corner_mask & ~c_squares_mask
+
+        # 手の並べ替え用の静的な優先度 (大きいほど先に探索する)
+        self.square_priority = {}
+        for y in range(height):
+            for x in range(width):
+                bit = square_bit(x, y)
+                if bit & self.corner_mask:
+                    priority = 5
+                elif bit & x_squares_mask:
+                    priority = 0
+                elif bit & c_squares_mask:
+                    priority = 1
+                elif bit & pure_edge_mask:
+                    priority = 3
+                elif x in (1, width - 2) or y in (1, height - 2):
+                    priority = 1
                 else:
-                    p = 2
-                prio[b] = p
-        self.prio = prio
+                    priority = 2
+                self.square_priority[bit] = priority
 
-        self.tt = {}
-        self.ecache = {}  # 評価値の控え (局面 → 評価値)
-        self.ecache_src = None  # 控えを作ったときの点数表
+        # 準偶数理論用: 盤面を 4 区画 (象限) に分け、各マスが属する区画マスクを覚える
+        self.quadrant_of_square = {}
+        for y_range in (range(0, height // 2), range(height // 2, height)):
+            for x_range in (range(0, width // 2), range(width // 2, width)):
+                quad_mask = 0
+                for y in y_range:
+                    for x in x_range:
+                        quad_mask |= square_bit(x, y)
+                bits = quad_mask
+                while bits:
+                    bit = bits & -bits
+                    bits ^= bit
+                    self.quadrant_of_square[bit] = quad_mask
+
+        # 探索状態・キャッシュ
+        self.transposition_table = {}
+        self.eval_cache = {}
         self.nodes = 0
         self.deadline = 0.0
 
-        # 準偶数理論用: 盤を 4 区画に分け、各マスがどの区画かを覚える
-        self.quad_of = {}
-        quads = []
-        for qy in (range(0, h // 2), range(h // 2, h)):
-            for qx in (range(0, w // 2), range(w // 2, w)):
-                q = 0
-                for y in qy:
-                    for x in qx:
-                        q |= bit(x, y)
-                quads.append(q)
-        for q in quads:
-            x = q
-            while x:
-                b = x & -x
-                x ^= b
-                self.quad_of[b] = q
-        # 確定石の判定用: 4 本の辺
-        self.edge_lines = [sum(bit(x, 0) for x in range(w)), sum(bit(x, h - 1) for x in range(w)),
-                           sum(bit(0, y) for y in range(h)), sum(bit(w - 1, y) for y in range(h))]
-        self.use_mpc = USE_MPC
+        # 8x8 盤面かつ設定が有効な場合のみ学習済み重みと高速テーブルを準備
+        self.learned_weights = None
+        self.fast_pattern_tables = None
+        if height == 8 and width == 8 and USE_LEARNED:
+            self.learned_weights = load_learned_weights()
+            if self.learned_weights is not None:
+                self.fast_pattern_tables = build_merged_pattern_tables(self.learned_weights)
 
-        # 8x8 なら学習した点数表を使う (ファイルが無ければ手作りの評価)
-        self.learned = None
-        if h == 8 and w == 8 and USE_LEARNED:
-            if not _learned_cache:
-                _learned_cache.append(_load_weights_near())
-            self.learned = _learned_cache[0]
+    # --- 盤面操作 ---
 
+    def get_legal_moves(self, my_bits, opp_bits):
+        empty_mask = ~(my_bits | opp_bits) & self.full_mask
+        legal_mask = 0
+        for shift, wrap_mask in self.left_shift_dirs:
+            masked_opp = wrap_mask & opp_bits
+            masked_empty = wrap_mask & empty_mask
+            line = (my_bits << shift) & masked_opp
+            while line:
+                line <<= shift
+                legal_mask |= line & masked_empty
+                line &= masked_opp
+        for shift, wrap_mask in self.right_shift_dirs:
+            masked_opp = wrap_mask & opp_bits
+            masked_empty = wrap_mask & empty_mask
+            line = (my_bits >> shift) & masked_opp
+            while line:
+                line >>= shift
+                legal_mask |= line & masked_empty
+                line &= masked_opp
+        return legal_mask
 
-    def moves(self, p, o):
-        empty = ~(p | o) & self.full
-        mv = 0
-        for s, m in self.ldirs:
-            mo = m & o
-            me = m & empty
-            t = (p << s) & mo
-            while t:
-                t <<= s
-                mv |= t & me
-                t &= mo
-        for s, m in self.rdirs:
-            mo = m & o
-            me = m & empty
-            t = (p >> s) & mo
-            while t:
-                t >>= s
-                mv |= t & me
-                t &= mo
-        return mv
-
-    def flips(self, p, o, b):
-        f = 0
-        for s, m in self.ldirs:
-            t = (b << s) & m & o
-            acc = 0
-            while t:
-                acc |= t
-                t = (t << s) & m
-                if t & p:
-                    f |= acc
+    def get_flips(self, my_bits, opp_bits, move_bit):
+        flipped = 0
+        for shift, wrap_mask in self.left_shift_dirs:
+            cursor = (move_bit << shift) & wrap_mask & opp_bits
+            candidates = 0
+            while cursor:
+                candidates |= cursor
+                cursor = (cursor << shift) & wrap_mask
+                if cursor & my_bits:
+                    flipped |= candidates
                     break
-                t &= o
-        for s, m in self.rdirs:
-            t = (b >> s) & m & o
-            acc = 0
-            while t:
-                acc |= t
-                t = (t >> s) & m
-                if t & p:
-                    f |= acc
+                cursor &= opp_bits
+        for shift, wrap_mask in self.right_shift_dirs:
+            cursor = (move_bit >> shift) & wrap_mask & opp_bits
+            candidates = 0
+            while cursor:
+                candidates |= cursor
+                cursor = (cursor >> shift) & wrap_mask
+                if cursor & my_bits:
+                    flipped |= candidates
                     break
-                t &= o
-        return f
+                cursor &= opp_bits
+        return flipped
 
-    def neighbors(self, x):
-        r = 0
-        for s, m in self.ldirs:
-            r |= (x << s) & m
-        for s, m in self.rdirs:
-            r |= (x >> s) & m
-        return r
+    def get_neighbors(self, bits):
+        adjacent = 0
+        for shift, wrap_mask in self.left_shift_dirs:
+            adjacent |= (bits << shift) & wrap_mask
+        for shift, wrap_mask in self.right_shift_dirs:
+            adjacent |= (bits >> shift) & wrap_mask
+        return adjacent
 
+    # --- 評価・確定石 ---
 
-    def final_score(self, p, o):
-        pc = _popcount(p)
-        oc = _popcount(o)
-        empties = self.n - pc - oc
-        if pc > oc:
-            pc += empties
-        elif oc > pc:
-            oc += empties
-        return (pc - oc) * EXACT_SCALE
+    def calc_final_score(self, my_bits, opp_bits):
+        my_count = my_bits.bit_count()
+        opp_count = opp_bits.bit_count()
+        empties = self.num_squares - my_count - opp_count
+        if my_count > opp_count:
+            my_count += empties
+        elif opp_count > my_count:
+            opp_count += empties
+        return (my_count - opp_count) * EXACT_SCALE
 
-    def evaluate(self, p, o, mp=None):
-        learned = self.learned
-        if learned is not None:
-            if self.ecache_src is not learned or len(self.ecache) > 2000000:
-                self.ecache = {}
-                self.ecache_src = learned
-            v = self.ecache.get((p, o))
-            if v is not None:
-                return v
-        pc_ = _popcount
-        w = WEIGHTS
-        occupied = p | o
-        empty = ~occupied & self.full
+    def evaluate(self, my_bits, opp_bits, my_legal_moves=None):
+        learned_weights = self.learned_weights
+        if learned_weights is not None:
+            if len(self.eval_cache) > MAX_EVAL_CACHE_ENTRIES:
+                self.eval_cache.clear()
+            cached = self.eval_cache.get((my_bits, opp_bits))
+            if cached is not None:
+                return cached
 
-        if mp is None:
-            mp = self.moves(p, o)
-        mo = self.moves(o, p)
-        cp = pc_(mp)
-        co = pc_(mo)
+        bit_count = int.bit_count
+        weights = HANDCRAFTED_WEIGHTS
+        occupied = my_bits | opp_bits
+        empty_mask = ~occupied & self.full_mask
 
-        score = w["mob"] * (cp - co) / (cp + co + 2) + w["mob_lin"] * (cp - co)
-        score += w["corner_move"] * (pc_(mp & self.corner_mask) - pc_(mo & self.corner_mask))
+        if my_legal_moves is None:
+            my_legal_moves = self.get_legal_moves(my_bits, opp_bits)
+        opp_legal_moves = self.get_legal_moves(opp_bits, my_bits)
+        my_mobility = bit_count(my_legal_moves)
+        opp_mobility = bit_count(opp_legal_moves)
 
-        pmp = pc_(empty & self.neighbors(o))
-        pmo = pc_(empty & self.neighbors(p))
-        score += w["pmob"] * (pmp - pmo) / (pmp + pmo + 2)
+        score = (
+            weights["mobility_ratio"] * (my_mobility - opp_mobility) / (my_mobility + opp_mobility + 2)
+            + weights["mobility_diff"] * (my_mobility - opp_mobility)
+            + weights["corner_move"] * (
+                bit_count(my_legal_moves & self.corner_mask) - bit_count(opp_legal_moves & self.corner_mask)
+            )
+        )
 
-        around_empty = self.neighbors(empty)
-        fp = pc_(p & around_empty)
-        fo = pc_(o & around_empty)
-        score += w["front"] * (fo - fp) / (fp + fo + 1)
+        my_potential = bit_count(empty_mask & self.get_neighbors(opp_bits))
+        opp_potential = bit_count(empty_mask & self.get_neighbors(my_bits))
+        score += weights["potential_mob"] * (my_potential - opp_potential) / (my_potential + opp_potential + 2)
 
-        stable_p = 0
-        stable_o = 0
-        for cb, xb, cmask, path_h, path_v in self.corner_info:
-            if cb & p:
-                score += w["corner"]
-                for path in (path_h, path_v):
-                    for b in path:
-                        if b & p:
-                            stable_p |= b
+        around_empty = self.get_neighbors(empty_mask)
+        my_frontier = bit_count(my_bits & around_empty)
+        opp_frontier = bit_count(opp_bits & around_empty)
+        score += weights["frontier"] * (opp_frontier - my_frontier) / (my_frontier + opp_frontier + 1)
+
+        my_stable_edge = 0
+        opp_stable_edge = 0
+        for corner_bit, x_bit, c_mask, horiz_path, vert_path in self.corner_info:
+            if corner_bit & my_bits:
+                score += weights["corner"]
+                for path in (horiz_path, vert_path):
+                    for bit in path:
+                        if bit & my_bits:
+                            my_stable_edge |= bit
                         else:
                             break
-            elif cb & o:
-                score -= w["corner"]
-                for path in (path_h, path_v):
-                    for b in path:
-                        if b & o:
-                            stable_o |= b
+            elif corner_bit & opp_bits:
+                score -= weights["corner"]
+                for path in (horiz_path, vert_path):
+                    for bit in path:
+                        if bit & opp_bits:
+                            opp_stable_edge |= bit
                         else:
                             break
             else:
-                if xb & p:
-                    score -= w["x"]
-                elif xb & o:
-                    score += w["x"]
-                score -= w["c"] * (pc_(cmask & p) - pc_(cmask & o))
-        score += w["stable"] * (pc_(stable_p & ~self.corner_mask) - pc_(stable_o & ~self.corner_mask))
+                if x_bit & my_bits:
+                    score -= weights["x_square"]
+                elif x_bit & opp_bits:
+                    score += weights["x_square"]
+                score -= weights["c_square"] * (bit_count(c_mask & my_bits) - bit_count(c_mask & opp_bits))
 
-        score += w["edge"] * (pc_(p & self.edge_mask) - pc_(o & self.edge_mask))
-        score += w["disc"] * (pc_(p) - pc_(o))
+        score += weights["stable_edge"] * (
+            bit_count(my_stable_edge & ~self.corner_mask) - bit_count(opp_stable_edge & ~self.corner_mask)
+        )
+        score += weights["disc_count"] * (bit_count(my_bits) - bit_count(opp_bits))
 
-        if self.learned is not None:
-            ph = phase_of(self.n - pc_(occupied))
-            W = self.learned[ph]
-            s = W[I_BIAS] + W[I_MOB] * (cp - co) + W[I_BASE] * score / 100
-            s += _pattern_sum(_fast_tables(self.learned)[ph], p, o)
-            v = int(s * 100)
-            self.ecache[(p, o)] = v
-            return v
+        if learned_weights is not None:
+            phase = get_game_phase(self.num_squares - bit_count(occupied))
+            phase_weights = learned_weights[phase]
+            combined = (
+                phase_weights[INDEX_BIAS]
+                + phase_weights[INDEX_MOBILITY] * (my_mobility - opp_mobility)
+                + phase_weights[INDEX_HANDCRAFTED] * score / 100
+                + sum_pattern_scores(self.fast_pattern_tables[phase], my_bits, opp_bits)
+            )
+            result = int(combined * 100)
+            self.eval_cache[(my_bits, opp_bits)] = result
+            return result
+
         return int(score)
 
-    def hand_evaluate(self, p, o):
-        learned, self.learned = self.learned, None
-        try:
-            return self.evaluate(p, o)
-        finally:
-            self.learned = learned
-
-    def stable_edges(self, p, o):
-        sp = so = 0
-        for cb, _, _, path_h, path_v in self.corner_info:
-            if cb & p:
-                owner = p
-            elif cb & o:
-                owner = o
+    def get_stable_edge_discs(self, my_bits, opp_bits):
+        my_stable = 0
+        opp_stable = 0
+        for corner_bit, _, _, horiz_path, vert_path in self.corner_info:
+            if corner_bit & my_bits:
+                owner = my_bits
+            elif corner_bit & opp_bits:
+                owner = opp_bits
             else:
                 continue
-            acc = 0
-            for path in (path_h, path_v):
-                for b in path:
-                    if b & owner:
-                        acc |= b
+            connected = 0
+            for path in (horiz_path, vert_path):
+                for bit in path:
+                    if bit & owner:
+                        connected |= bit
                     else:
                         break
-            if owner is p:
-                sp |= acc
+            if owner is my_bits:
+                my_stable |= connected
             else:
-                so |= acc
-        occ = p | o
-        for line in self.edge_lines:
-            if occ & line == line:
-                sp |= line & p
-                so |= line & o
-        return sp, so
+                opp_stable |= connected
 
+        occupied = my_bits | opp_bits
+        for edge_line in self.edge_lines:
+            if (occupied & edge_line) == edge_line:
+                my_stable |= edge_line & my_bits
+                opp_stable |= edge_line & opp_bits
+        return my_stable, opp_stable
 
-    def order(self, p, o, mv, depth, tt_move):
-        bits = []
-        while mv:
-            b = mv & -mv
-            mv ^= b
-            bits.append(b)
-        if len(bits) <= 1:
-            return bits
-        prio = self.prio
+    # --- 手の並べ替え・探索 ---
+
+    def order_moves(self, my_bits, opp_bits, legal_mask, depth, tt_best_move):
+        move_bits = []
+        while legal_mask:
+            move_bit = legal_mask & -legal_mask
+            legal_mask ^= move_bit
+            move_bits.append(move_bit)
+        if len(move_bits) <= 1:
+            return move_bits
+
+        square_priority = self.square_priority
         if depth >= 3:
-            keyed = []
-            for b in bits:
-                f = self.flips(p, o, b)
-                np_ = p | b | f
-                no = o & ~f
-                empty_after = ~(np_ | no) & self.full
-                pot = _popcount(self.neighbors(np_) & empty_after)
-                k = _popcount(self.moves(no, np_)) * 8 + pot - prio[b] * 6
-                if b == tt_move:
-                    k = -INF
-                keyed.append((k, b))
-            keyed.sort()
-            return [b for _, b in keyed]
-        bits.sort(key=lambda b: -prio[b])
-        if tt_move in bits:
-            bits.remove(tt_move)
-            bits.insert(0, tt_move)
-        return bits
+            bit_count = int.bit_count
+            scored_moves = []
+            for move_bit in move_bits:
+                flipped = self.get_flips(my_bits, opp_bits, move_bit)
+                next_my = my_bits | move_bit | flipped
+                next_opp = opp_bits & ~flipped
+                empty_after = ~(next_my | next_opp) & self.full_mask
+                frontier_after = bit_count(self.get_neighbors(next_my) & empty_after)
+                opp_mob_after = bit_count(self.get_legal_moves(next_opp, next_my))
+                sort_key = opp_mob_after * 8 + frontier_after - square_priority[move_bit] * 6
+                if move_bit == tt_best_move:
+                    sort_key = -INF
+                scored_moves.append((sort_key, move_bit))
+            scored_moves.sort()
+            return [move_bit for _, move_bit in scored_moves]
 
-    def search(self, p, o, depth, alpha, beta, passed):
+        move_bits.sort(key=lambda bit: -square_priority[bit])
+        if tt_best_move in move_bits:
+            move_bits.remove(tt_best_move)
+            move_bits.insert(0, tt_best_move)
+        return move_bits
+
+    def search_midgame(self, my_bits, opp_bits, depth, alpha, beta, prev_passed):
         self.nodes += 1
-        if (self.nodes & 1023) == 0 and time.perf_counter() > self.deadline:
-            raise _Timeout
+        if (self.nodes & TIME_CHECK_NODE_MASK) == 0 and time.perf_counter() > self.deadline:
+            raise SearchTimeout
 
-        if (p | o) == self.full:
-            return self.final_score(p, o)
+        if (my_bits | opp_bits) == self.full_mask:
+            return self.calc_final_score(my_bits, opp_bits)
 
-        mv = self.moves(p, o)
-        if not mv:
-            if passed:
-                return self.final_score(p, o)
-            return -self.search(o, p, depth, -beta, -alpha, True)
+        legal_mask = self.get_legal_moves(my_bits, opp_bits)
+        if not legal_mask:
+            if prev_passed:
+                return self.calc_final_score(my_bits, opp_bits)
+            return -self.search_midgame(opp_bits, my_bits, depth, -beta, -alpha, True)
 
         if depth <= 0:
-            return self.evaluate(p, o, mv)
+            return self.evaluate(my_bits, opp_bits, legal_mask)
 
-        alpha0 = alpha
-        key = (p, o)
-        tt_move = 0
+        original_alpha = alpha
+        tt_key = (my_bits, opp_bits)
+        tt_best_move = 0
         if depth >= 2:
-            e = self.tt.get(key)
-            if e is not None:
-                d, flag, val, bm = e
-                tt_move = bm
-                if d >= depth:
-                    if flag == _EXACT:
-                        return val
-                    if flag == _LOWER:
-                        if val > alpha:
-                            alpha = val
-                    elif val < beta:
-                        beta = val
+            cached = self.transposition_table.get(tt_key)
+            if cached is not None:
+                cached_depth, cached_flag, cached_score, cached_move = cached
+                tt_best_move = cached_move
+                if cached_depth >= depth:
+                    if cached_flag == TT_EXACT:
+                        return cached_score
+                    if cached_flag == TT_LOWER_BOUND:
+                        if cached_score > alpha:
+                            alpha = cached_score
+                    elif cached_score < beta:
+                        beta = cached_score
                     if alpha >= beta:
-                        return val
+                        return cached_score
 
-        if self.use_mpc and depth >= MPC_MIN_DEPTH and -MPC_GUARD < alpha and beta < MPC_GUARD:
-            prm = MPC_PARAMS.get((depth, mpc_stage(self.n - _popcount(p | o))))
-            if prm is not None:
-                a, bb, sg = prm
-                ds = mpc_shallow_depth(depth)
-                up = math.ceil((beta + MPC_T * sg - bb) / a)
-                if up < MPC_GUARD and self.search(p, o, ds, up - 1, up, False) >= up:
+        if USE_MPC and depth >= MPC_MIN_DEPTH and -MPC_GUARD < alpha and beta < MPC_GUARD:
+            empties = self.num_squares - (my_bits | opp_bits).bit_count()
+            mpc = get_mpc_params(depth, empties)
+            if mpc is not None:
+                slope, intercept, std_dev = mpc
+                shallow_depth = get_mpc_shallow_depth(depth)
+                upper_bound = math.ceil((beta + MPC_SIGMA_THRESHOLD * std_dev - intercept) / slope)
+                if upper_bound < MPC_GUARD and self.search_midgame(my_bits, opp_bits, shallow_depth, upper_bound - 1, upper_bound, False) >= upper_bound:
                     return beta
-                lo = math.floor((alpha - MPC_T * sg - bb) / a)
-                if lo > -MPC_GUARD and self.search(p, o, ds, lo, lo + 1, False) <= lo:
+                lower_bound = math.floor((alpha - MPC_SIGMA_THRESHOLD * std_dev - intercept) / slope)
+                if lower_bound > -MPC_GUARD and self.search_midgame(my_bits, opp_bits, shallow_depth, lower_bound, lower_bound + 1, False) <= lower_bound:
                     return alpha
 
-        best = -INF
+        best_score = -INF
         best_move = 0
-        first = True
-        for b in self.order(p, o, mv, depth, tt_move):
-            f = self.flips(p, o, b)
-            np_ = p | b | f
-            no = o & ~f
-            if first:
-                v = -self.search(no, np_, depth - 1, -beta, -alpha, False)
-                first = False
+        is_first_move = True
+        for move_bit in self.order_moves(my_bits, opp_bits, legal_mask, depth, tt_best_move):
+            flipped = self.get_flips(my_bits, opp_bits, move_bit)
+            next_my = my_bits | move_bit | flipped
+            next_opp = opp_bits & ~flipped
+            if is_first_move:
+                score = -self.search_midgame(next_opp, next_my, depth - 1, -beta, -alpha, False)
+                is_first_move = False
             else:
-                v = -self.search(no, np_, depth - 1, -alpha - 1, -alpha, False)
-                if alpha < v < beta:
-                    v = -self.search(no, np_, depth - 1, -beta, -v, False)
-            if v > best:
-                best = v
-                best_move = b
-                if v > alpha:
-                    alpha = v
+                score = -self.search_midgame(next_opp, next_my, depth - 1, -alpha - 1, -alpha, False)
+                if alpha < score < beta:
+                    score = -self.search_midgame(next_opp, next_my, depth - 1, -beta, -score, False)
+            if score > best_score:
+                best_score = score
+                best_move = move_bit
+                if score > alpha:
+                    alpha = score
                     if alpha >= beta:
                         break
 
         if depth >= 2:
-            if best <= alpha0:
-                flag = _UPPER
-            elif best >= beta:
-                flag = _LOWER
+            if best_score <= original_alpha:
+                flag = TT_UPPER_BOUND
+            elif best_score >= beta:
+                flag = TT_LOWER_BOUND
             else:
-                flag = _EXACT
-            self.tt[key] = (depth, flag, best, best_move)
-        return best
+                flag = TT_EXACT
+            self.transposition_table[tt_key] = (depth, flag, best_score, best_move)
+        return best_score
 
-    def solve(self, p, o, alpha, beta, passed, empties):
+    def search_endgame(self, my_bits, opp_bits, alpha, beta, prev_passed, empties):
         self.nodes += 1
-        if (self.nodes & 1023) == 0 and time.perf_counter() > self.deadline:
-            raise _Timeout
-        mv = self.moves(p, o)
-        if not mv:
-            if passed or empties == 0:
-                return self.final_score(p, o)
-            return -self.solve(o, p, -beta, -alpha, True, empties)
+        if (self.nodes & TIME_CHECK_NODE_MASK) == 0 and time.perf_counter() > self.deadline:
+            raise SearchTimeout
+
+        legal_mask = self.get_legal_moves(my_bits, opp_bits)
+        if not legal_mask:
+            if prev_passed or empties == 0:
+                return self.calc_final_score(my_bits, opp_bits)
+            return -self.search_endgame(opp_bits, my_bits, -beta, -alpha, True, empties)
+
         if empties == 1:
-            f = self.flips(p, o, mv)
-            return self.final_score(p | mv | f, o & ~f)
+            flipped = self.get_flips(my_bits, opp_bits, legal_mask)
+            return self.calc_final_score(my_bits | legal_mask | flipped, opp_bits & ~flipped)
 
         if empties >= 6:
-            sp, so = self.stable_edges(p, o)
-            upper = (self.n - 2 * _popcount(so)) * EXACT_SCALE
-            if upper <= alpha:
-                return upper
-            lower = (2 * _popcount(sp) - self.n) * EXACT_SCALE
-            if lower >= beta:
-                return lower
+            my_stable, opp_stable = self.get_stable_edge_discs(my_bits, opp_bits)
+            max_possible = (self.num_squares - 2 * opp_stable.bit_count()) * EXACT_SCALE
+            if max_possible <= alpha:
+                return max_possible
+            min_possible = (2 * my_stable.bit_count() - self.num_squares) * EXACT_SCALE
+            if min_possible >= beta:
+                return min_possible
 
-        alpha0 = alpha
-        key = None
-        tt_move = 0
+        original_alpha = alpha
+        tt_key = None
+        tt_best_move = 0
         if empties >= 7:
-            key = (p, o)
-            e = self.tt.get(key)
-            if e is not None:
-                d, flag, val, bm = e
-                tt_move = bm
-                if d >= 100:
-                    if flag == _EXACT:
-                        return val
-                    if flag == _LOWER:
-                        if val > alpha:
-                            alpha = val
-                    elif val < beta:
-                        beta = val
+            tt_key = (my_bits, opp_bits)
+            cached = self.transposition_table.get(tt_key)
+            if cached is not None:
+                cached_depth, cached_flag, cached_score, cached_move = cached
+                tt_best_move = cached_move
+                if cached_depth >= TT_EXACT_DEPTH:
+                    if cached_flag == TT_EXACT:
+                        return cached_score
+                    if cached_flag == TT_LOWER_BOUND:
+                        if cached_score > alpha:
+                            alpha = cached_score
+                    elif cached_score < beta:
+                        beta = cached_score
                     if alpha >= beta:
-                        return val
+                        return cached_score
 
         if empties >= 6:
-            moves = self.order(p, o, mv, 3, tt_move)
+            ordered_moves = self.order_moves(my_bits, opp_bits, legal_mask, 3, tt_best_move)
         else:
-            moves = []
-            prio = self.prio
-            while mv:
-                b = mv & -mv
-                mv ^= b
-                moves.append(b)
-            empty = ~(p | o) & self.full
-            quad_of = self.quad_of
-            moves.sort(key=lambda b: (-(_popcount(empty & quad_of[b]) & 1), -prio[b]))
+            ordered_moves = []
+            while legal_mask:
+                move_bit = legal_mask & -legal_mask
+                legal_mask ^= move_bit
+                ordered_moves.append(move_bit)
+            empty_mask = ~(my_bits | opp_bits) & self.full_mask
+            quadrant_of = self.quadrant_of_square
+            square_priority = self.square_priority
+            ordered_moves.sort(
+                key=lambda bit: (-((empty_mask & quadrant_of[bit]).bit_count() & 1), -square_priority[bit])
+            )
 
-        best = -INF
+        best_score = -INF
         best_move = 0
-        first = True
-        for b in moves:
-            f = self.flips(p, o, b)
-            np_ = p | b | f
-            no = o & ~f
-            if first:
-                v = -self.solve(no, np_, -beta, -alpha, False, empties - 1)
-                first = False
+        is_first_move = True
+        for move_bit in ordered_moves:
+            flipped = self.get_flips(my_bits, opp_bits, move_bit)
+            next_my = my_bits | move_bit | flipped
+            next_opp = opp_bits & ~flipped
+            if is_first_move:
+                score = -self.search_endgame(next_opp, next_my, -beta, -alpha, False, empties - 1)
+                is_first_move = False
             else:
-                v = -self.solve(no, np_, -alpha - 1, -alpha, False, empties - 1)
-                if alpha < v < beta:
-                    v = -self.solve(no, np_, -beta, -v, False, empties - 1)
-            if v > best:
-                best = v
-                best_move = b
-                if v > alpha:
-                    alpha = v
+                score = -self.search_endgame(next_opp, next_my, -alpha - 1, -alpha, False, empties - 1)
+                if alpha < score < beta:
+                    score = -self.search_endgame(next_opp, next_my, -beta, -score, False, empties - 1)
+            if score > best_score:
+                best_score = score
+                best_move = move_bit
+                if score > alpha:
+                    alpha = score
                     if alpha >= beta:
                         break
 
-        if key is not None:
-            if best <= alpha0:
-                flag = _UPPER
-            elif best >= beta:
-                flag = _LOWER
+        if tt_key is not None:
+            if best_score <= original_alpha:
+                flag = TT_UPPER_BOUND
+            elif best_score >= beta:
+                flag = TT_LOWER_BOUND
             else:
-                flag = _EXACT
-            self.tt[key] = (100, flag, best, best_move)
-        return best
+                flag = TT_EXACT
+            self.transposition_table[tt_key] = (TT_EXACT_DEPTH, flag, best_score, best_move)
+        return best_score
 
-    def iterate(self, p, o, root, max_depth, start, budget):
-        self.deadline = start + budget
-        best = root[0]
+    def iterative_deepening_search(self, my_bits, opp_bits, ordered_moves, max_depth, start_time, time_budget):
+        self.deadline = start_time + time_budget
+        best_move = ordered_moves[0]
+        completed_scores = {}
+        completed_depth = 0
+        prev_best_score = None
+
         for depth in range(1, max_depth + 1):
-            cur_best = 0
+            current_best = 0
+            current_scores = {}
             try:
                 alpha = -INF
-                scores = {}
-                for i, b in enumerate(root):
-                    f = self.flips(p, o, b)
-                    np_ = p | b | f
-                    no = o & ~f
-                    if i == 0:
-                        v = -self.search(no, np_, depth - 1, -INF, -alpha, False)
+                for index, move_bit in enumerate(ordered_moves):
+                    flipped = self.get_flips(my_bits, opp_bits, move_bit)
+                    next_my = my_bits | move_bit | flipped
+                    next_opp = opp_bits & ~flipped
+                    if index == 0:
+                        score = -self.search_midgame(next_opp, next_my, depth - 1, -INF, -alpha, False)
                     else:
-                        v = -self.search(no, np_, depth - 1, -alpha - 1, -alpha, False)
-                        if v > alpha:
-                            v = -self.search(no, np_, depth - 1, -INF, -v, False)
-                    scores[b] = v
-                    if v > alpha:
-                        alpha = v
-                        cur_best = b
-            except _Timeout:
-                if cur_best:
-                    best = cur_best
+                        score = -self.search_midgame(next_opp, next_my, depth - 1, -alpha - 1, -alpha, False)
+                        if score > alpha:
+                            score = -self.search_midgame(next_opp, next_my, depth - 1, -INF, -score, False)
+                    current_scores[move_bit] = score
+                    if score > alpha:
+                        alpha = score
+                        current_best = move_bit
+            except SearchTimeout:
+                if current_best:
+                    best_move = current_best
                 break
-            best = cur_best
-            root.sort(key=lambda b: -scores[b])
-            if time.perf_counter() - start > budget * 0.6:
+
+            if completed_scores:
+                prev_best_score = completed_scores[best_move]
+            best_move = current_best
+            completed_scores = current_scores
+            completed_depth = depth
+            ordered_moves.sort(key=lambda bit: -current_scores[bit])
+
+            if time.perf_counter() - start_time > time_budget * 0.6:
                 break
-        return best, root
 
-    def choose(self, p, o, legal):
-        start = time.perf_counter()
-        empties = self.n - _popcount(p | o)
-        self.nodes = 0
-        if len(self.tt) > 2_000_000:
-            self.tt.clear()
+        best_score_discs = None
+        if best_move in completed_scores:
+            best_score_discs = average_even_odd_score(completed_scores[best_move], prev_best_score)
 
-        root = self.order(p, o, legal, 3, 0)
-        if len(root) == 1:
-            return root[0]
+        return best_move, ordered_moves, completed_depth, best_score_discs
 
-        if empties > ENDGAME_EMPTIES:
-            best, _ = self.iterate(p, o, root, empties, start, TIME_LIMIT)
-            return best
+    def evaluate_all_moves(self, my_bits, opp_bits, candidate_bits, time_limit, max_depth=None):
+        start_time = time.perf_counter()
+        self.deadline = start_time + time_limit
+        empties = self.num_squares - (my_bits | opp_bits).bit_count()
+        depth_limit = min(empties, max_depth or empties)
 
-        best, root = self.iterate(p, o, root, min(empties, 8), start, ENDGAME_TIME_LIMIT * 0.15)
-        self.deadline = start + ENDGAME_TIME_LIMIT
-        try:
-            s = EXACT_SCALE
-            alpha, beta = -s, s
-            win_or_draw = 0
-            for i, b in enumerate(root):
-                f = self.flips(p, o, b)
-                np_ = p | b | f
-                no = o & ~f
-                if i == 0:
-                    v = -self.solve(no, np_, -beta, -alpha, False, empties - 1)
-                else:
-                    v = -self.solve(no, np_, -alpha - 1, -alpha, False, empties - 1)
-                    if alpha < v < beta:
-                        v = -self.solve(no, np_, -beta, -v, False, empties - 1)
-                if v > alpha:
-                    alpha = v
-                    win_or_draw = b
-                    if v >= beta:
-                        break
-            if win_or_draw:
-                best = win_or_draw
-        except _Timeout:
-            pass
-        return best
-
-
-_engines = {}
-
-
-# 考える時間は、ファイルの先頭の設定を使う
-TIME_LIMIT = STRONG_TIME_LIMIT
-ENDGAME_TIME_LIMIT = STRONG_ENDGAME_TIME_LIMIT
-
-
-_weights_status = ["まだ読んでいない"]
-
-
-def _load_weights_near():
-    import os
-
-    dirs = []
-    try:
-        dirs.append(os.path.dirname(os.path.abspath(__file__)))
-    except NameError:
-        pass
-    dirs.append(os.getcwd())
-    for d in dirs:
-        path = os.path.join(d, WEIGHTS_FILE)
-        if os.path.exists(path):
+        scores = {}
+        prev_scores = {}
+        completed_depth = 0
+        for depth in range(1, depth_limit + 1):
+            current_scores = {}
             try:
-                w = load_learned_weights(path)
-            except Exception:
-                w = None
-            if w is not None:
-                _weights_status[0] = f"学習した点数表を使う ({path})"
-                return w
-            _weights_status[0] = f"{path} が読めないので、手作りの評価だけで打つ"
-            return None
-    _weights_status[0] = f"{WEIGHTS_FILE} が見つからないので、手作りの評価だけで打つ (置くと強くなる)"
-    return None
+                for move_bit in candidate_bits:
+                    flipped = self.get_flips(my_bits, opp_bits, move_bit)
+                    current_scores[move_bit] = -self.search_midgame(
+                        opp_bits & ~flipped, my_bits | move_bit | flipped, depth - 1, -INF, INF, False
+                    )
+            except SearchTimeout:
+                break
+            prev_scores = scores
+            scores = current_scores
+            completed_depth = depth
+            if time.perf_counter() - start_time > time_limit * 0.4:
+                break
 
-def _strong_get_action(board, moves):
-    if len(moves) == 1:
-        return moves[0]
-    try:
-        h = len(board)
-        w = len(board[0])
-        eng = _engines.get((h, w))
-        if eng is None:
-            eng = _engines[(h, w)] = Engine(h, w)
-        p = o = 0
-        for y in range(h):
-            row = board[y]
-            for x in range(w):
-                c = row[x]
-                if c == 1:
-                    p |= 1 << (y * w + x)
-                elif c == -1:
-                    o |= 1 << (y * w + x)
-        legal = 0
-        for x, y in moves:
-            legal |= 1 << (y * w + x)
-        b = eng.choose(p, o, legal)
-        idx = b.bit_length() - 1
-        move = [idx % w, idx // w]
-        if move in [list(m) for m in moves]:
-            return move
-    except Exception:
-        pass
-    return moves[0]
+        if not scores:
+            for move_bit in candidate_bits:
+                flipped = self.get_flips(my_bits, opp_bits, move_bit)
+                scores[move_bit] = -self.evaluate(opp_bits & ~flipped, my_bits | move_bit | flipped)
+
+        averaged_scores = {
+            move_bit: average_even_odd_score(score, prev_scores.get(move_bit))
+            for move_bit, score in scores.items()
+        }
+        return averaged_scores, completed_depth
+
+    def choose_strong_midgame_move(self, my_bits, opp_bits, legal_mask):
+        start_time = time.perf_counter()
+        self.nodes = 0
+        if len(self.transposition_table) > MAX_TT_ENTRIES:
+            self.transposition_table.clear()
+
+        empties = self.num_squares - (my_bits | opp_bits).bit_count()
+        ordered_moves = self.order_moves(my_bits, opp_bits, legal_mask, 3, 0)
+        best_move, _, completed_depth, best_score_discs = self.iterative_deepening_search(
+            my_bits, opp_bits, ordered_moves, empties, start_time, STRONG_TIME_LIMIT
+        )
+        elapsed_sec = time.perf_counter() - start_time
+        return best_move, best_score_discs, completed_depth, elapsed_sec
+
+    def choose_endgame_move(self, my_bits, opp_bits, legal_mask):
+        start_time = time.perf_counter()
+        empties = self.num_squares - (my_bits | opp_bits).bit_count()
+        self.nodes = 0
+        if len(self.transposition_table) > MAX_TT_ENTRIES:
+            self.transposition_table.clear()
+
+        ordered_moves = self.order_moves(my_bits, opp_bits, legal_mask, 3, 0)
+        if len(ordered_moves) == 1:
+            return ordered_moves[0]
+
+        best_move, ordered_moves, _, _ = self.iterative_deepening_search(
+            my_bits, opp_bits, ordered_moves, min(empties, 8), start_time, STRONG_ENDGAME_TIME_LIMIT * 0.15
+        )
+
+        self.deadline = start_time + STRONG_ENDGAME_TIME_LIMIT
+        try:
+            alpha = -EXACT_SCALE
+            beta = EXACT_SCALE
+            win_or_draw_move = 0
+            for index, move_bit in enumerate(ordered_moves):
+                flipped = self.get_flips(my_bits, opp_bits, move_bit)
+                next_my = my_bits | move_bit | flipped
+                next_opp = opp_bits & ~flipped
+                if index == 0:
+                    score = -self.search_endgame(next_opp, next_my, -beta, -alpha, False, empties - 1)
+                else:
+                    score = -self.search_endgame(next_opp, next_my, -alpha - 1, -alpha, False, empties - 1)
+                    if alpha < score < beta:
+                        score = -self.search_endgame(next_opp, next_my, -beta, -score, False, empties - 1)
+                if score > alpha:
+                    alpha = score
+                    win_or_draw_move = move_bit
+                    if score >= beta:
+                        break
+            if win_or_draw_move:
+                best_move = win_or_draw_move
+        except SearchTimeout:
+            pass
+
+        return best_move
 
 
-class _State:
+_engines_by_size = {}
+
+
+def get_engine(height, width):
+    engine = _engines_by_size.get((height, width))
+    if engine is None:
+        engine = _engines_by_size[(height, width)] = OthelloEngine(height, width)
+    return engine
+
+
+# =============================================================================
+# 6. 対局状態の管理とログ出力
+# =============================================================================
+
+class GameState:
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.turn = 0              # 自分が何手目か
-        self.switch_at = random.randint(*SWITCH_RANDOM) + SWITCH_OFFSET
-        self.last_discs = 0
-        self.after = None          # 自分が打った直後の局面 (自分の石, 相手の石)
+        self.turn_count = 0
+        self.switch_turn = random.randint(*SWITCH_RANDOM) + SWITCH_OFFSET
+        self.last_disc_count = 0
+        self.board_after_my_move = None  # 直前に自分が打った直後の (my_bits, opp_bits)
 
 
-_state = _State()
+_game_state = GameState()
 
 
-def _log(msg=""):
+def log_message(message=""):
     if not VERBOSE:
         return
     try:
-        print(msg, flush=True)
+        print(message, flush=True)
     except UnicodeEncodeError:
-        enc = sys.stdout.encoding or "utf-8"
-        print(msg.encode(enc, "replace").decode(enc), flush=True)
+        encoding = sys.stdout.encoding or "utf-8"
+        print(message.encode(encoding, "replace").decode(encoding), flush=True)
 
 
-def _corner_squares(w, h):
-    return {(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)}
+def display_width(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WFA" else 1 for ch in text)
 
 
-def _near_corner_squares(w, h):
-    near = set()
-    for cx, cy in _corner_squares(w, h):
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                x, y = cx + dx, cy + dy
-                if (dx or dy) and 0 <= x < w and 0 <= y < h:
-                    near.add((x, y))
-    return near
+def pad_left(text, target_width):
+    return " " * max(0, target_width - display_width(text)) + text
 
 
-def _to_bits(board, w, h):
-    p = o = 0
-    for y in range(h):
-        for x in range(w):
-            if board[y][x] == 1:
-                p |= 1 << (y * w + x)
-            elif board[y][x] == -1:
-                o |= 1 << (y * w + x)
-    return p, o
+def pad_right(text, target_width):
+    return text + " " * max(0, target_width - display_width(text))
 
 
-def _xy(b, w):
-    i = b.bit_length() - 1
-    return [i % w, i // w]
-
-
-def _to_disc(v):
-    return v / EXACT_SCALE if abs(v) >= MPC_GUARD else v / 100
-
-
-def _get_engine(h, w):
-    eng = _engines.get((h, w))
-    if eng is None:
-        eng = _engines[(h, w)] = Engine(h, w)
-    return eng
-
-
-def _report_opponent(eng, p, o, w):
-    if _state.after is None:
-        _log("  相手の手: (この対局で最初の自分の手番)")
+def report_opponent_moves(engine, my_bits, opp_bits, width):
+    if not VERBOSE:
         return
-    p0, o0 = _state.after
-    placed = (p | o) & ~(p0 | o0)
-    n_opp_moves = eng.moves(o0, p0).bit_count()
-    if not placed:
-        _log(f"  相手の手: パス (相手が置ける場所は {n_opp_moves} か所)")
+    if _game_state.board_after_my_move is None:
+        log_message("  相手の手: (この対局で最初の自分の手番)")
         return
-    flipped = (p0 & o).bit_count()
-    squares = []
-    x = placed
-    while x:
-        b = x & -x
-        x ^= b
-        squares.append(_xy(b, w))
-    if len(squares) == 1:
-        _log(f"  相手の手: {squares[0]} (返したコマ {flipped}、相手が置けた場所 {n_opp_moves} か所)")
+
+    prev_my, prev_opp = _game_state.board_after_my_move
+    placed_mask = (my_bits | opp_bits) & ~(prev_my | prev_opp)
+    opp_legal_count = engine.get_legal_moves(prev_opp, prev_my).bit_count()
+
+    if not placed_mask:
+        log_message(f"  相手の手: パス (相手が置ける場所は {opp_legal_count} か所)")
+        return
+
+    flipped_count = (prev_my & opp_bits).bit_count()
+    placed_squares = []
+    bits = placed_mask
+    while bits:
+        move_bit = bits & -bits
+        bits ^= move_bit
+        placed_squares.append(bit_to_xy(move_bit, width))
+
+    if len(placed_squares) == 1:
+        log_message(f"  相手の手: {placed_squares[0]} (返したコマ {flipped_count}、相手が置けた場所 {opp_legal_count} か所)")
     else:
-        _log(f"  相手の手: {', '.join(map(str, squares))} の {len(squares)} 手 (その間こちらはパス、返されたコマ 合計 {flipped})")
+        moves_text = ", ".join(map(str, placed_squares))
+        log_message(
+            f"  相手の手: {moves_text} の {len(placed_squares)} 手 "
+            f"(その間こちらはパス、返されたコマ 合計 {flipped_count})"
+        )
 
 
-def _w(s):
-    import unicodedata
-    return sum(2 if unicodedata.east_asian_width(ch) in "WFA" else 1 for ch in s)
+def print_move_table(rows):
+    if not VERBOSE:
+        return
+    log_message("    手       返すコマ   評価値      種類        判定")
+    for move, flip_count, eval_text, kind_label, verdict in rows:
+        log_message(f"    [{move[0]},{move[1]}]    {flip_count:>3}      {eval_text:>8}    {kind_label:<8}    {verdict}")
 
 
-def _rj(s, n):
-    return " " * max(0, n - _w(s)) + s
+def print_strong_midgame_table(
+    moves, chosen_move, best_score, main_depth, ref_scores, ref_depth, flipped_counts, get_square_kind, width
+):
+    best_text = "-" if best_score is None else f"{best_score:+.1f}"
+    header_main = f"本番({main_depth}手先)"
+    header_ref = f"浅い読み({ref_depth}手先)"
+    log_message(
+        "    "
+        + pad_right("手", 9)
+        + pad_right("返すコマ", 10)
+        + pad_left(header_main, 16)
+        + pad_left(header_ref, 20)
+        + "    "
+        + pad_right("種類", 12)
+        + "判定"
+    )
+
+    sorted_moves = sorted(moves, key=lambda m: (m != chosen_move, -ref_scores.get(xy_to_bit(m, width), -1e9)))
+    for move in sorted_moves:
+        ref_val = ref_scores.get(xy_to_bit(move, width))
+        if move == chosen_move:
+            main_text = best_text
+            verdict = "選択 (本番の探索でいちばん良い手)"
+        else:
+            main_text = "-" if best_score is None else f"{best_score:+.1f} より悪い"
+            verdict = "-"
+        ref_text = "-" if ref_val is None else f"{ref_val:+.1f}"
+        log_message(
+            "    "
+            + pad_right(f"[{move[0]},{move[1]}]", 9)
+            + pad_left(str(flipped_counts[tuple(move)]), 5)
+            + " " * 5
+            + pad_left(main_text, 16)
+            + pad_left(ref_text, 20)
+            + "    "
+            + pad_right(get_square_kind(move), 12)
+            + verdict
+        )
+
+    log_message(
+        f"    (本番: {main_depth} 手先まで読んで手を決めた値。速く読むため、選んだ手より悪いとわかった手は正確な値を出さない。"
+        f"浅い読み: 全部の手を {ref_depth} 手先と 1 手浅い読みの平均で読み直した参考値で、手の選び方には使わない)"
+    )
 
 
-def _lj(s, n):
-    return s + " " * max(0, n - _w(s))
+# =============================================================================
+# 7. スロースタート AI の手選択ロジック
+# =============================================================================
+
+def select_normal_move(candidates, scores_by_move):
+    worst_score = min(scores_by_move.values())
+    if len(candidates) >= 2:
+        filtered = [move for move in candidates if scores_by_move[tuple(move)] > worst_score]
+        if not filtered:
+            filtered = candidates
+    else:
+        filtered = candidates
+
+    near_zero_moves = (
+        [move for move in filtered if abs(scores_by_move[tuple(move)]) <= NORMAL_RANDOM_RANGE]
+        if NORMAL_RANDOM_RANGE > 0
+        else []
+    )
+
+    if near_zero_moves:
+        chosen = random.choice(near_zero_moves)
+        reason = f"評価値が ±{NORMAL_RANDOM_RANGE:g} 以内の {len(near_zero_moves)} 手からランダム"
+    elif NORMAL_POLICY == "median":
+        ordered = sorted(filtered, key=lambda move: scores_by_move[tuple(move)])
+        chosen = ordered[len(ordered) // 2]
+        reason = "評価値が中央値の手"
+    elif NORMAL_POLICY == "zero":
+        chosen = min(filtered, key=lambda move: (abs(scores_by_move[tuple(move)]), -scores_by_move[tuple(move)]))
+        reason = "評価値が 0 に近い手 (互角を保つ)"
+    else:
+        non_negative = [move for move in filtered if scores_by_move[tuple(move)] >= 0]
+        if non_negative:
+            chosen = min(non_negative, key=lambda move: scores_by_move[tuple(move)])
+            reason = "評価値が 0 以上で一番小さい手 (互角を保ちつつ不利にしない)"
+        else:
+            chosen = max(filtered, key=lambda move: scores_by_move[tuple(move)])
+            reason = "0 以上の手がないので一番良い手"
+
+    return chosen, filtered, near_zero_moves, reason
 
 
-def _print_table(rows):
-    _log("    手       返すコマ   評価値      種類        判定")
-    for mv, fl, ev, kind, verdict in rows:
-        _log(f"    [{mv[0]},{mv[1]}]    {fl:>3}      {ev:>8}    {kind:<8}    {verdict}")
+def choose_move(engine, my_bits, opp_bits, moves, width, height):
+    my_discs = my_bits.bit_count()
+    opp_discs = opp_bits.bit_count()
+    total_discs = my_discs + opp_discs
+    empties = width * height - total_discs
 
+    if total_discs < _game_state.last_disc_count or total_discs <= 5:
+        _game_state.reset()
+    _game_state.last_disc_count = total_discs
+    _game_state.turn_count += 1
 
-def _evaluate_all(eng, p, o, cand_bits, time_limit, max_depth=None):
-    start = time.perf_counter()
-    eng.deadline = start + time_limit
-    empties = eng.n - (p | o).bit_count()
-    scores, prev, depth_done = {}, {}, 0
-    for depth in range(1, min(empties, max_depth or empties) + 1):
-        cur = {}
-        try:
-            for b in cand_bits:
-                f = eng.flips(p, o, b)
-                cur[b] = -eng.search(o & ~f, p | b | f, depth - 1, -INF, INF, False)
-        except _Timeout:
-            break
-        prev, scores, depth_done = scores, cur, depth
-        if time.perf_counter() - start > time_limit * 0.4:
-            break
-    if not scores:
-        for b in cand_bits:
-            f = eng.flips(p, o, b)
-            scores[b] = -eng.evaluate(o & ~f, p | b | f)
-    return {b: _even_odd_avg(v, prev.get(b)) for b, v in scores.items()}, depth_done
+    mode = "normal" if _game_state.turn_count < _game_state.switch_turn else "strong"
 
+    move_bits = {tuple(move): xy_to_bit(move, width) for move in moves}
+    flips_cache = {}
 
-def _even_odd_avg(v, v_prev):
-    if v_prev is None or abs(v) >= MPC_GUARD or abs(v_prev) >= MPC_GUARD:
-        return _to_disc(v)
-    return _to_disc((v + v_prev) / 2)
+    def get_move_flips(move):
+        key = tuple(move)
+        flipped = flips_cache.get(key)
+        if flipped is None:
+            flipped = engine.get_flips(my_bits, opp_bits, move_bits[key])
+            flips_cache[key] = flipped
+        return flipped
 
+    flipped_counts = {tuple(move): get_move_flips(move).bit_count() for move in moves} if VERBOSE else {}
 
-def _strong_midgame(eng, p, o, legal_bits):
-    start = time.perf_counter()
-    eng.deadline = start + STRONG_TIME_LIMIT
-    eng.nodes = 0
-    if len(eng.tt) > 2_000_000:
-        eng.tt.clear()
-    root = eng.order(p, o, legal_bits, 3, 0)
-    empties = eng.n - (p | o).bit_count()
-    best, scores, depth_done = root[0], {}, 0
-    prev_best_v = None
-    for depth in range(1, empties + 1):
-        cur_best, cur = 0, {}
-        try:
-            alpha = -INF
-            for i, b in enumerate(root):
-                f = eng.flips(p, o, b)
-                np_, no = p | b | f, o & ~f
-                if i == 0:
-                    v = -eng.search(no, np_, depth - 1, -INF, -alpha, False)
-                else:
-                    v = -eng.search(no, np_, depth - 1, -alpha - 1, -alpha, False)
-                    if v > alpha:
-                        v = -eng.search(no, np_, depth - 1, -INF, -v, False)
-                cur[b] = v
-                if v > alpha:
-                    alpha, cur_best = v, b
-        except _Timeout:
-            if cur_best:
-                best = cur_best
-            break
-        if scores:
-            prev_best_v = scores[best]
-        best, scores, depth_done = cur_best, cur, depth
-        root.sort(key=lambda b: -cur[b])
-        if time.perf_counter() - start > STRONG_TIME_LIMIT * 0.6:
-            break
-    out = {b: _to_disc(v) for b, v in scores.items()}
-    if best in scores:
-        out[best] = _even_odd_avg(scores[best], prev_best_v)
-    return best, out, depth_done, time.perf_counter() - start
+    def get_square_kind(move):
+        bit = move_bits[tuple(move)]
+        if bit & engine.corner_mask:
+            return "角"
+        if bit & engine.near_corner_mask:
+            return "角の周り"
+        return "-"
 
-
-def _choose(board, moves):
-    h, w = len(board), len(board[0])
-    discs = sum(1 for row in board for c in row if c != 0)
-    if discs < _state.last_discs or discs <= 5:
-        _state.reset()
-    _state.last_discs = discs
-    _state.turn += 1
-    mode = "normal" if _state.turn < _state.switch_at else "strong"
-
-    eng = _get_engine(h, w)
-    p, o = _to_bits(board, w, h)
-    bit = lambda m: 1 << (m[1] * w + m[0])
-    flips = {tuple(m): eng.flips(p, o, bit(m)).bit_count() for m in moves}
-    corners, near = _corner_squares(w, h), _near_corner_squares(w, h)
-    kind = lambda m: "角" if tuple(m) in corners else ("角の周り" if tuple(m) in near else "-")
-
-    _log("=" * 64)
-    _log(f"[スロースタートAI] 自分の {_state.turn} 手目 / 本気を出すのは {_state.switch_at} 手目から → 今は {mode}")
-    if _state.turn == 1:
-        _log(f"  点数表: {_weights_status[0]}")
-    _report_opponent(eng, p, o, w)
-    _log(f"  空きマス {w * h - discs}、石 自分 {p.bit_count()} - 相手 {o.bit_count()}、置ける場所 {len(moves)} か所")
+    log_message("=" * 64)
+    log_message(
+        f"[スロースタートAI] 自分の {_game_state.turn_count} 手目 / "
+        f"本気を出すのは {_game_state.switch_turn} 手目から → 今は {mode}"
+    )
+    if _game_state.turn_count == 1:
+        log_message(f"  点数表: {_weights_status_message}")
+    report_opponent_moves(engine, my_bits, opp_bits, width)
+    log_message(f"  空きマス {empties}、石 自分 {my_discs} - 相手 {opp_discs}、置ける場所 {len(moves)} か所")
 
     if len(moves) == 1:
-        m = moves[0]
-        _print_table([(m, flips[tuple(m)], "-", kind(m), "選択 (打てるのはここだけ)")])
-        return m, "打てるのはここだけ"
+        chosen = moves[0]
+        if VERBOSE:
+            print_move_table([(chosen, flipped_counts[tuple(chosen)], "-", get_square_kind(chosen), "選択 (打てるのはここだけ)")])
+        return chosen, get_move_flips(chosen), "打てるのはここだけ"
 
-    corner_moves = [m for m in moves if tuple(m) in corners]
+    corner_moves = [move for move in moves if move_bits[tuple(move)] & engine.corner_mask]
     if corner_moves:
-        m = max(corner_moves, key=lambda c: flips[tuple(c)])
-        _print_table([(c, flips[tuple(c)], "-", kind(c),
-                       "選択 (角を優先)" if c == m else ("角 (返すコマが少ない)" if c in corner_moves else "-"))
-                      for c in moves])
-        return m, "角が空いているので優先して取った"
+        chosen = max(corner_moves, key=lambda move: get_move_flips(move).bit_count())
+        if VERBOSE:
+            rows = []
+            for move in moves:
+                if move == chosen:
+                    verdict = "選択 (角を優先)"
+                elif move in corner_moves:
+                    verdict = "角 (返すコマが少ない)"
+                else:
+                    verdict = "-"
+                rows.append((move, flipped_counts[tuple(move)], "-", get_square_kind(move), verdict))
+            print_move_table(rows)
+        return chosen, get_move_flips(chosen), "角が空いているので優先して取った"
 
     if mode == "strong":
-        empties = w * h - discs
-        if empties <= ENDGAME_EMPTIES:
-            t = time.perf_counter()
-            m = _strong_get_action(board, moves)
-            _print_table([(c, flips[tuple(c)], "-", kind(c), "選択" if c == m else "-") for c in moves])
-            return m, f"本気モード: 残り {empties} マスなので勝ち負けを最後まで読み切った ({time.perf_counter() - t:.1f} 秒、読んだ局面 {eng.nodes})"
-        legal_bits = 0
-        for c in moves:
-            legal_bits |= bit(c)
-        b, sc, depth, sec = _strong_midgame(eng, p, o, legal_bits)
-        m = _xy(b, w)
-        nodes = eng.nodes
-        ref_depth = max(1, min(4, depth - 2))
-        ref, ref_done = _evaluate_all(eng, p, o, [bit(c) for c in moves], REFERENCE_TIME_LIMIT, ref_depth)
-        best_v = sc.get(b)
-        best_txt = "-" if best_v is None else f"{best_v:+.1f}"
-        h_main, h_ref = f"本番({depth}手先)", f"浅い読み({ref_done}手先)"
-        _log("    " + _lj("手", 9) + _lj("返すコマ", 10) + _rj(h_main, 16) + _rj(h_ref, 20) + "    " + _lj("種類", 12) + "判定")
-        for c in sorted(moves, key=lambda c: (c != m, -ref.get(bit(c), -1e9))):
-            v = ref.get(bit(c))
-            main = best_txt if c == m else ("-" if best_v is None else f"{best_v:+.1f} より悪い")
-            verdict = "選択 (本番の探索でいちばん良い手)" if c == m else "-"
-            _log("    " + _lj(f"[{c[0]},{c[1]}]", 9) + _rj(str(flips[tuple(c)]), 5) + " " * 5 + _rj(main, 16)
-                 + _rj("-" if v is None else f"{v:+.1f}", 20) + "    " + _lj(kind(c), 12) + verdict)
-        _log(f"    (本番: {depth} 手先まで読んで手を決めた値。速く読むため、選んだ手より悪いとわかった手は正確な値を出さない。"
-             f"浅い読み: 全部の手を {ref_done} 手先と 1 手浅い読みの平均で読み直した参考値で、手の選び方には使わない)")
-        return m, f"本気モード: strong_ai と同じ探索でいちばん良い手 ({sec:.1f} 秒、読んだ局面 {nodes})"
+        legal_mask = 0
+        for move in moves:
+            legal_mask |= move_bits[tuple(move)]
 
-    cand = [c for c in moves if tuple(c) not in near]
-    note = ""
-    if not cand:
-        cand, note = list(moves), "角の周りにしか打てないので、角の周りも候補にした。"
-    t = time.perf_counter()
-    scores, depth = _evaluate_all(eng, p, o, [bit(c) for c in cand], NORMAL_TIME_LIMIT)
-    sc = {tuple(c): scores[bit(c)] for c in cand}
-    worst = min(sc.values())
-    keep = [c for c in cand if sc[tuple(c)] > worst] if len(cand) >= 2 else cand
-    if not keep:
-        keep = cand
-    near_zero = [c for c in keep if abs(sc[tuple(c)]) <= NORMAL_RANDOM_RANGE] if NORMAL_RANDOM_RANGE > 0 else []
-    if near_zero:
-        m = random.choice(near_zero)
-        why = f"評価値が ±{NORMAL_RANDOM_RANGE:g} 以内の {len(near_zero)} 手からランダム"
-    elif NORMAL_POLICY == "median":
-        ordered = sorted(keep, key=lambda c: sc[tuple(c)])
-        m = ordered[len(ordered) // 2]
-        why = "評価値が中央値の手"
-    elif NORMAL_POLICY == "zero":
-        m = min(keep, key=lambda c: (abs(sc[tuple(c)]), -sc[tuple(c)]))
-        why = "評価値が 0 に近い手 (互角を保つ)"
-    else:
-        plus = [c for c in keep if sc[tuple(c)] >= 0]
-        if plus:
-            m = min(plus, key=lambda c: sc[tuple(c)])
-            why = "評価値が 0 以上で一番小さい手 (互角を保ちつつ不利にしない)"
-        else:
-            m = max(keep, key=lambda c: sc[tuple(c)])
-            why = "0 以上の手がないので一番良い手"
-    rows = []
-    for c in sorted(moves, key=lambda c: -sc.get(tuple(c), -1e9)):
-        v = sc.get(tuple(c))
-        if c == m:
-            verdict = "選択 (" + why + ")"
-        elif v is None:
-            verdict = "除外 (角の周り)"
-        elif c not in keep:
-            verdict = "除外 (最悪の手)"
-        elif c in near_zero:
-            verdict = f"候補 (±{NORMAL_RANDOM_RANGE:g} 以内)"
-        else:
-            verdict = "候補"
-        rows.append((c, flips[tuple(c)], "-" if v is None else f"{v:+.1f}", kind(c), verdict))
-    _print_table(rows)
-    _log(f"    (評価値は石何個分の有利さ。全部の手を {depth} 手先と 1 手浅い読みの平均、{time.perf_counter() - t:.1f} 秒)")
-    if note:
-        _log("    " + note)
-    return m, f"普通の手: {why}"
+        if empties <= ENDGAME_EMPTIES:
+            start_time = time.perf_counter()
+            best_bit = engine.choose_endgame_move(my_bits, opp_bits, legal_mask)
+            elapsed_sec = time.perf_counter() - start_time
+            chosen = bit_to_xy(best_bit, width)
+            if VERBOSE:
+                rows = [
+                    (move, flipped_counts[tuple(move)], "-", get_square_kind(move), "選択" if move == chosen else "-")
+                    for move in moves
+                ]
+                print_move_table(rows)
+            reason = (
+                f"本気モード: 残り {empties} マスなので勝ち負けを最後まで読み切った "
+                f"({elapsed_sec:.1f} 秒、読んだ局面 {engine.nodes})"
+            )
+            return chosen, get_move_flips(chosen), reason
+
+        best_bit, best_score, main_depth, elapsed_sec = engine.choose_strong_midgame_move(my_bits, opp_bits, legal_mask)
+        chosen = bit_to_xy(best_bit, width)
+        searched_nodes = engine.nodes
+
+        if VERBOSE:
+            ref_max_depth = max(1, min(4, main_depth - 2))
+            ref_scores, ref_depth = engine.evaluate_all_moves(
+                my_bits, opp_bits, [move_bits[tuple(move)] for move in moves], REFERENCE_TIME_LIMIT, ref_max_depth
+            )
+            print_strong_midgame_table(
+                moves, chosen, best_score, main_depth, ref_scores, ref_depth, flipped_counts, get_square_kind, width
+            )
+
+        reason = f"本気モード: strong_ai と同じ探索でいちばん良い手 ({elapsed_sec:.1f} 秒、読んだ局面 {searched_nodes})"
+        return chosen, get_move_flips(chosen), reason
+
+    candidates = [move for move in moves if not (move_bits[tuple(move)] & engine.near_corner_mask)]
+    extra_note = ""
+    if not candidates:
+        candidates = list(moves)
+        extra_note = "角の周りにしか打てないので、角の周りも候補にした。"
+
+    start_time = time.perf_counter()
+    raw_scores, completed_depth = engine.evaluate_all_moves(
+        my_bits, opp_bits, [move_bits[tuple(move)] for move in candidates], NORMAL_TIME_LIMIT
+    )
+    scores_by_move = {tuple(move): raw_scores[move_bits[tuple(move)]] for move in candidates}
+    chosen, filtered, near_zero_moves, policy_reason = select_normal_move(candidates, scores_by_move)
+
+    if VERBOSE:
+        rows = []
+        for move in sorted(moves, key=lambda m: -scores_by_move.get(tuple(m), -1e9)):
+            val = scores_by_move.get(tuple(move))
+            if move == chosen:
+                verdict = f"選択 ({policy_reason})"
+            elif val is None:
+                verdict = "除外 (角の周り)"
+            elif move not in filtered:
+                verdict = "除外 (最悪の手)"
+            elif move in near_zero_moves:
+                verdict = f"候補 (±{NORMAL_RANDOM_RANGE:g} 以内)"
+            else:
+                verdict = "候補"
+            eval_text = "-" if val is None else f"{val:+.1f}"
+            rows.append((move, flipped_counts[tuple(move)], eval_text, get_square_kind(move), verdict))
+        print_move_table(rows)
+        log_message(
+            f"    (評価値は石何個分の有利さ。全部の手を {completed_depth} 手先と 1 手浅い読みの平均、"
+            f"{time.perf_counter() - start_time:.1f} 秒)"
+        )
+        if extra_note:
+            log_message("    " + extra_note)
+
+    return chosen, get_move_flips(chosen), f"普通の手: {policy_reason}"
 
 
 def get_action(board, moves):
-    h, w = len(board), len(board[0])
-    m, reason = _choose(board, moves)
-    eng = _get_engine(h, w)
-    p, o = _to_bits(board, w, h)
-    b = 1 << (m[1] * w + m[0])
-    f = eng.flips(p, o, b)
-    _state.after = (p | b | f, o & ~f)
-    _log(f"  → 選んだ手: [{m[0]},{m[1]}] (返すコマ {f.bit_count()})  理由: {reason}")
-    return m
+    height = len(board)
+    width = len(board[0])
+    engine = get_engine(height, width)
+    my_bits, opp_bits = board_to_bitboards(board, width, height)
+
+    chosen_move, flipped_bits, reason = choose_move(engine, my_bits, opp_bits, moves, width, height)
+    chosen_bit = xy_to_bit(chosen_move, width)
+
+    _game_state.board_after_my_move = (my_bits | chosen_bit | flipped_bits, opp_bits & ~flipped_bits)
+    log_message(f"  → 選んだ手: [{chosen_move[0]},{chosen_move[1]}] (返すコマ {flipped_bits.bit_count()})  理由: {reason}")
+    return chosen_move

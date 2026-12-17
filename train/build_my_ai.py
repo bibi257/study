@@ -512,4 +512,8 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+    if "--force" not in sys.argv:
+        sys.exit("my_ai.py は 2026-12-17 から直接編集する形に変えた (名前を分かりやすくした版)。"
+                 "このスクリプトで作り直すと古い名前の版で上書きされるので、使うときは --force を付ける。")
     main()
