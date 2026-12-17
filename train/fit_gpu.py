@@ -42,7 +42,7 @@ def featurize(chunk):
     M = engine_module()
     eng = M.Engine(8, 8)
     eng.learned = None
-    feats = np.zeros((len(chunk), 56), dtype=np.int32)
+    feats = np.zeros((len(chunk), len(M.pattern_features(0, 0))), dtype=np.int32)
     extra = np.zeros((len(chunk), 4), dtype=np.float32)  # 段階, 着手可能数の差, 手作りの評価 (石), 正解
     for k, (p, o, y) in enumerate(chunk):
         feats[k] = M.pattern_features(p, o)
