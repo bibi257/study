@@ -1,5 +1,5 @@
 name: match
-# my_ai.py (スロースタート AI) を strong_ai・my_ai_v2 と 100 局ずつ (20 局 x 5 台) 対戦させる。オフライン (サーバーには繋がない)。
+# my_ai.py (スロースタート AI) をほかの AI と対戦させる。strong_ai・my_ai_v2 は 100 局 (20 局 x 5 台)、ほかは 20 局。オフライン (サーバーには繋がない)。
 on:
   workflow_dispatch:
   push:
@@ -14,6 +14,16 @@ jobs:
       matrix:
         opp: [strong_ai, my_ai_v2]
         shard: [0, 1, 2, 3, 4]
+        include:
+          - {opp: my_ai_v1, shard: 0}
+          - {opp: my_ai_old, shard: 0}
+          - {opp: trial, shard: 0}
+          - {opp: minimax, shard: 0}
+          - {opp: mcts, shard: 0}
+          - {opp: mobility, shard: 0}
+          - {opp: positional, shard: 0}
+          - {opp: greedy, shard: 0}
+          - {opp: random, shard: 0}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
